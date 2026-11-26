@@ -281,24 +281,23 @@ def evaluate_protocol_version(versions, version_name_map):
         return (chosen_version, chosen_name, color)
 
 
-def determine_protocol_version(se_status_ver, se_status_init, se_status_op, se_selected_version):
-    ver_str = se_status_ver.capitalize()
-    init_str = se_status_init.capitalize()
-    op_str = se_status_op.capitalize()
+def determine_protocol_version(
+    se_status_ver,
+    se_status_init,
+    se_status_op,
+    se_selected_version,
+):
+    try:
+        version = int(se_selected_version)
+    except (TypeError, ValueError):
+        return "N/A"
 
-    if (ver_str in ["Incomplete", "Error"]) and (init_str in ["Incomplete", "Error"]) and (op_str == "Deny_v"):
-        return "All"
-    if (ver_str in ["Complete", "Error"]) and (init_str in ["Incomplete", "Error"]) and (op_str == "Deny_v"):
-        return "All"
-    if ver_str == "Complete" and init_str == "Complete" and op_str != "Not_Available":
-        if se_selected_version == 2:
-            return "2"
-        elif se_selected_version == 3:
-            return "3"
-        else:
-            return "Unknown"
+    name = globals.protocol_version_names.get(version, "")
 
-    return "Unknown Protocol version"
+    if version == 255:
+        return "N/A"
+
+    return f"{version} ({name})" if name else str(version)
 
 
 def format_j3072_status(byte_val, device_type):

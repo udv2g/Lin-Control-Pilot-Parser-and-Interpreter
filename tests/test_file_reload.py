@@ -37,8 +37,11 @@ def test_second_file_replaces_the_first(gui, open_file):
     assert after == alone
     assert sorted(after["validity"]) == list(range(1, 464))
     recent = _recent_data_tab(gui)
+    rows = recent.split("\n")
     for absent in ("EvID", "SeID", "EvModeCtrl", "EvJ3072", "SeTargets1"):
-        assert f"{absent}\n0\n" in recent, f"Recent Data counts {absent} frames the file does not have"
+        # the table lists only frame types seen in the window; an absent type has no row
+        assert absent not in rows, f"Recent Data lists {absent} frames the file does not have"
+    assert "SeStatus" in rows and "EvStatus" in rows
 
 
 def test_short_file_after_one_with_bad_frames(gui, open_file, tmp_path):

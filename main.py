@@ -6,7 +6,7 @@ from PyQt5.QtWidgets import (
     QToolButton, QScrollArea, QShortcut, QInputDialog, QMessageBox, QTabWidget
 )
 from PyQt5.QtGui import QFont, QIcon, QFontMetrics, QKeySequence, QTextCursor, QColor, QPalette, QMovie
-from PyQt5.QtCore import Qt, QTimer, QSize, QSettings, QCoreApplication
+from PyQt5.QtCore import Qt, QTimer, QSize, QSettings, QCoreApplication, QObject, QEvent
 import copy
 import os
 import sys
@@ -17,12 +17,14 @@ import sys
 import globals
 import time
 import math
+import bisect # for debug log smart load
+
+import re
+
 
 '''
-Stable state of J3068/2
+code comments for current project
 
-Next Fixes
--- fix so that debug log isn't laggy with lots of frames
 '''
 
 from data_processing import format_frame, format_selected_version, format_amp_value, format_voltage_value, \
@@ -45,6 +47,7 @@ live_data_log = globals.live_data_log
 auto_update1 = globals.auto_update
 
 # ---------------- Globals --------------------
+frame_validity_map = {}
 raw_file_buffer = ""
 is_spaced_format = False
 frames_parsed = 0
@@ -62,14 +65,10 @@ evID_buffer = {}
 seID_buffer = {}
 evJ3072_buffer = {}
 seJ3072_buffer = {}
-
-
-
+modbus_send_buffer = ""
+modbus_recv_buffer = ""
 evID_stage_bytes = bytearray()
 seID_stage_bytes = bytearray()
-
-
-
 raw_byte_list = []
 fsm_state = 0
 fsm_buffer = []
@@ -102,6 +101,46 @@ frame_type_map = {
     # Add new frame types here for recent data
 }
 
+valid_frame_count = 0
+invalid_frame_count = 0
+
+# for bottom right valid invalid and N/A frame counts
+def store_frame_validity(frame_number, is_valid):
+    """
+    Store one frame's validity and update the running totals.
+
+    is_valid:
+        True  = valid
+        False = invalid
+    """
+    global valid_frame_count, invalid_frame_count
+
+    previous_state = frame_validity_map.get(frame_number)
+
+    # Remove the previous result if this frame is being updated.
+    if previous_state is True:
+        valid_frame_count -= 1
+    elif previous_state is False:
+        invalid_frame_count -= 1
+
+    frame_validity_map[frame_number] = is_valid
+
+    if is_valid is True:
+        valid_frame_count += 1
+    elif is_valid is False:
+        invalid_frame_count += 1
+
+
+def reset_frame_validity_counts():
+    """
+    Clear the validity information when loading a new file or using
+    the trash button.
+    """
+    global valid_frame_count, invalid_frame_count
+
+    frame_validity_map.clear()
+    valid_frame_count = 0
+    invalid_frame_count = 0
 
 #   CollapsibleBox: for collapsible “dropdown” panels
 class CollapsibleBox(QWidget):
@@ -428,6 +467,54 @@ Left_one.clicked.connect(decrement_frame)
 Start_skip.clicked.connect(Start_frame)
 End_skip.clicked.connect(Last_frame)
 
+
+# Paste the new code starting here
+class FrameSliderArrowKeyFilter(QObject):
+    """
+    Reserve the Left and Right arrow keys for the frame slider.
+    """
+
+    def eventFilter(self, watched_object, event):
+        if event.type() not in (
+            QEvent.KeyPress,
+            QEvent.KeyRelease
+        ):
+            return False
+
+        if event.key() not in (
+            Qt.Key_Left,
+            Qt.Key_Right
+        ):
+            return False
+
+        # Do not move the slider while a popup dialog is open.
+        if QApplication.activeModalWidget() is not None:
+            return False
+
+        if not window.isActiveWindow():
+            return False
+
+        event.accept()
+
+        if event.type() == QEvent.KeyPress:
+            if event.key() == Qt.Key_Left:
+                decrement_frame()
+
+            elif event.key() == Qt.Key_Right:
+                increment_frame()
+
+        return True
+
+
+# Keep this variable so the filter remains active.
+frame_slider_arrow_filter = FrameSliderArrowKeyFilter(app)
+app.installEventFilter(frame_slider_arrow_filter)
+# End of new code
+
+
+top_bar = QHBoxLayout()
+top_bar.addStretch()
+
 top_bar = QHBoxLayout()
 top_bar.addStretch()
 spacer_label = QSpacerItem(205, 60, QSizePolicy.Minimum, QSizePolicy.Fixed)
@@ -449,6 +536,18 @@ result_display.setReadOnly(True)
 result_display.setFont(QFont("Times New Roman", 9))
 result_display.setAlignment(Qt.AlignCenter)
 result_display.setMinimumHeight(410)
+
+
+original_append = result_display.append
+
+def smart_append(text):
+    original_append(text)
+    if debug_dialog is not None and debug_dialog.isVisible():
+        debug_dialog.text_display.append(text)
+
+result_display.append = smart_append
+
+
 
 # ---------------------- Start of OP Drop Down ---------------------------------------
 task_operation_display = QTextEdit()
@@ -812,20 +911,30 @@ def toggle_na_view():
     refresh_all_displays(slider.value())
 
 class FormatSelectionDialog(QDialog):
-    def __init__(self, parent, guessed_spaced, guessed_binary):
+    def __init__(
+        self,
+        parent,
+        guessed_spaced=False,
+        guessed_binary=False,
+        guessed_ascii=False
+    ):
         super().__init__(parent)
+
         self.setWindowTitle("Select Frame Format")
         self.setModal(True)
 
         layout = QVBoxLayout(self)
 
-        # Radio buttons
+        # Format choices
         self.radio_no_spaces = QRadioButton("No Spaces (24)")
         self.radio_spaces = QRadioButton("Spaces (36)")
         self.radio_binary = QRadioButton("Binary")
+        self.radio_ascii = QRadioButton("ASCII File (.asc)")
 
-        # Set initial check states
-        if guessed_binary:
+        # Select the most likely format.
+        if guessed_ascii:
+            self.radio_ascii.setChecked(True)
+        elif guessed_binary:
             self.radio_binary.setChecked(True)
         elif guessed_spaced:
             self.radio_spaces.setChecked(True)
@@ -836,49 +945,59 @@ class FormatSelectionDialog(QDialog):
         layout.addWidget(self.radio_no_spaces)
         layout.addWidget(self.radio_spaces)
         layout.addWidget(self.radio_binary)
+        layout.addWidget(self.radio_ascii)
 
-        # Always visible buffer-frames input
+        # Buffer size
         self.buffer_label = QLabel("Enter amount of buffer frames:")
         self.buffer_edit = QLineEdit()
         self.buffer_edit.setPlaceholderText("ex. 100")
+
         layout.addWidget(self.buffer_label)
         layout.addWidget(self.buffer_edit)
 
-        # OK/Cancel buttons
-        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        # OK and Cancel
+        button_box = QDialogButtonBox(
+            QDialogButtonBox.Ok | QDialogButtonBox.Cancel
+        )
         button_box.accepted.connect(self.on_ok_pressed)
         button_box.rejected.connect(self.reject)
+
         layout.addWidget(button_box)
 
         self.setStyleSheet("""
             font-size: 8pt;
+
             QRadioButton, QLabel {
                 font-family: 'Times New Roman';
             }
+
             QPushButton {
                 font-size: 8pt;
             }
         """)
+
         self.setLayout(layout)
 
     def on_ok_pressed(self):
         global LAST_N_FRAMES
+
         text = self.buffer_edit.text().strip()
         LAST_N_FRAMES = int(text) if text.isdigit() else 100
+
         self.accept()
 
     def selected_format(self):
-        return (self.radio_spaces.isChecked(),
-                self.radio_binary.isChecked())
-
-    def on_binary_toggled(self, checked):
         """
-        Show/hide the buffer label & text box depending on whether
-        “Binary” is currently selected.
+        Returns:
+            chosen_spaced
+            chosen_binary
+            chosen_ascii
         """
-        self.buffer_label.setVisible(checked)
-        self.buffer_edit.setVisible(checked)
-
+        return (
+            self.radio_spaces.isChecked(),
+            self.radio_binary.isChecked(),
+            self.radio_ascii.isChecked()
+        )
 
 class SerialPortSelectionDialog(QDialog):
     def __init__(self, parent=None):
@@ -1086,6 +1205,40 @@ def display_frames(chunks):
     lines = ["L1", "L2", "L3", "N"]
     frequencies = ["None Supported", "50 Hz", "60 Hz", "50 Hz or 60 Hz"]
 
+    def log_modbus_data(direction, databytes):
+        """
+        Extracts Modbus payload from LIN multiplexed pages, strips FF padding,
+        buffers it in memory, and dynamically updates the Debug tabs if open.
+        """
+        global modbus_send_buffer, modbus_recv_buffer, debug_dialog
+        page = databytes[0]
+
+        # J3068/2 SunSpec Modbus tunnel data is contained within pages 97 through 133
+        if 97 <= page <= 133:
+            # Extract Modbus payload (Bytes 1 through 7) and filter out 0xFF padding
+            valid_bytes = [b for b in databytes[1:8] if b != 0xFF]
+
+            # If the page was entirely FF padding, skip processing it
+            if not valid_bytes:
+                return
+
+            payload_hex = "".join(f"{b:02X} " for b in valid_bytes)
+
+            # Start a new line for every new Modbus message
+            if page == 97:
+                payload_hex = "\n" + payload_hex
+
+            if direction == "send":
+                modbus_send_buffer += payload_hex
+                if debug_dialog is not None and debug_dialog.isVisible():
+                    debug_dialog.modbus_send_edit.moveCursor(QTextCursor.End)
+                    debug_dialog.modbus_send_edit.insertPlainText(payload_hex)
+            else:
+                modbus_recv_buffer += payload_hex
+                if debug_dialog is not None and debug_dialog.isVisible():
+                    debug_dialog.modbus_recv_edit.moveCursor(QTextCursor.End)
+                    debug_dialog.modbus_recv_edit.insertPlainText(payload_hex)
+
     def get_status_values(prefix, d1, store_to_ver_data=False):
         temp = d1 >> 1
         for i in range(1, 4):
@@ -1175,10 +1328,10 @@ def display_frames(chunks):
 
             if protected_id_valid and checksum_valid:
                 result_display.append("  Frame is valid")
-                frame_validity_map[frames_parsed] = True
+                store_frame_validity(frames_parsed, True)
                 last_valid_frame = frames_parsed
             else:
-                frame_validity_map[frames_parsed] = False
+                store_frame_validity(frames_parsed, False)
                 result_display.append(f"  Frame is invalid")
                 result_display.append(f"  Checksum from file: {file_checksum:02X}")
                 result_display.append(f"  Computed Checksum: {computed_checksum:02X}")
@@ -1329,7 +1482,7 @@ def display_frames(chunks):
 
                     for i, line_name in enumerate(lines):
                         amps_str = format_amp_value(databytes[i + 2])
-                        result_display.append(f"\t   &nbsp; &nbsp; EvRequestedCurrent{line_name}: {amps_str}")
+                        result_display.append(f"   EvRequestedCurrent{line_name}: {amps_str}") #weird glitch here fix
 
                     update_init_data("EvSelectedVersion", ev_sel_ver_str)
                     for i, line_name in enumerate(lines):
@@ -1633,6 +1786,10 @@ def display_frames(chunks):
                     evID_stage_bytes.extend(databytes)
 
                 if page == 0:
+                    # --- Reset CRC status to Pending (Brown) at start of transfer ---
+                    update_op_data("EvCRC32Result", "Pending")
+                    # ---------------------------------------------------------------------
+
                     result_display.append(f"    EvID Control Page: {page}")
                     if len(databytes) >= 7:
                         # As per Table 3 & Table 11
@@ -2439,10 +2596,17 @@ def display_frames(chunks):
                     result_display.append(f"   EvCrc32 Page: 251")
                     result_display.append(f"   EvCrc32 from frame = 0x{EvCrc32:08X}")
                     is_match, computed_crc = crc_check( EvCrc32, evID_stage_bytes)
+
+                    # CRC32 update ----------
                     if is_match:
-                        result_display.append(f"    <b><span style='color:green;'>    &nbsp;&nbsp;&nbsp;CRC Check: MATCH</span></b> (Computed: 0x{computed_crc:08X})")
+                        update_op_data("EvCRC32Result", "Match")
+                        result_display.append(
+                            f"    <b><span style='color:green;'>    &nbsp;&nbsp;&nbsp;CRC Check: MATCH</span></b> (Computed: 0x{computed_crc:08X})")
                     else:
-                        result_display.append(f"    <b><span style='color:red;'>    &nbsp;&nbsp;&nbsp;CRC Check: MISMATCH</span></b> (Computed: 0x{computed_crc:08X})")
+                        update_op_data("EvCRC32Result", "Mismatch")
+                        result_display.append(
+                            f"    <b><span style='color:red;'>    &nbsp;&nbsp;&nbsp;CRC Check: MISMATCH</span></b> (Computed: 0x{computed_crc:08X})")
+                    # ---------------------------------------
 
                     evID_stage_bytes.clear()
 
@@ -2462,6 +2626,11 @@ def display_frames(chunks):
                     seID_stage_bytes.extend(databytes)
 
                 if page == 0:
+
+                    # --- Reset CRC status to Pending (Brown) ---
+                    update_op_data("SeCRC32Result", "Pending")
+                    # ------------------------------------------------
+
                     result_display.append(f"    SeID Control Page: {page}")
                     if len(databytes) >= 7:
                         # As per Table 6 & Table 14
@@ -2885,16 +3054,23 @@ def display_frames(chunks):
                         update_op_data("SeHVESSEnergyCalc", f"Reserved 0x{SeHVESSEnergyCalc:02X}")
                     else:
                         update_op_data("SeHVESSEnergyCalc", f"{(SeHVESSEnergyCalc * 0.001000):.3f} kWh")
-
+                # CHANGED TO ACCOMMODATE CRC32 CHANGES DOESN'T WORK LIKE THIS IN CODE GEN
                 elif page == 251:
                     SeCrc32 = (databytes[4] << 24) | (databytes[3] << 16) | (databytes[2] << 8) | (databytes[1])
                     result_display.append(f"   SeCrc32 Page: 251")
                     result_display.append(f"   SeCrc32 from frame = 0x{SeCrc32:08X}")
                     is_match, computed_crc = crc_check( SeCrc32, seID_stage_bytes)
+
+                    # CRC32 UPDATE ---
                     if is_match:
-                        result_display.append(f"    <b><span style='color:green;'>    &nbsp;&nbsp;&nbsp;CRC Check: MATCH</span></b> (Computed: 0x{computed_crc:08X})")
+                        update_op_data("SeCRC32Result", "Match")
+                        result_display.append(
+                            f"    <b><span style='color:green;'>    &nbsp;&nbsp;&nbsp;CRC Check: MATCH</span></b> (Computed: 0x{computed_crc:08X})")
                     else:
-                        result_display.append(f"    <b><span style='color:red;'>    &nbsp;&nbsp;&nbsp;CRC Check: MISMATCH</span></b> (Computed: 0x{computed_crc:08X})")
+                        update_op_data("SeCRC32Result", "Mismatch")
+                        result_display.append(
+                            f"    <b><span style='color:red;'>    &nbsp;&nbsp;&nbsp;CRC Check: MISMATCH</span></b> (Computed: 0x{computed_crc:08X})")
+                    # ---------------------------------------
 
                     seID_stage_bytes.clear()
 
@@ -3057,6 +3233,7 @@ def display_frames(chunks):
 
 #-------------------------- J3072 Code Gen -----------------------------------------------------
             elif frame_id == 0x17:  # EvJ3072 (23)
+                log_modbus_data("send", databytes)
                 result_display.append("  Interpretation: EvJ3072")
                 page = databytes[0]
                 update_op_data("EvJ3072Page", str(page))
@@ -3312,6 +3489,7 @@ def display_frames(chunks):
 
 
             elif frame_id == 0x18:  # SeJ3072 (24)
+                log_modbus_data("recv", databytes)
                 result_display.append("  Interpretation: SeJ3072")
                 page = databytes[0]
                 update_op_data("SeJ3072Page", str(page))
@@ -3828,10 +4006,13 @@ def display_frames(chunks):
         except Exception as e:
             result_display.append(f"  Error processing frame: {e}")
             result_display.append("")
-            frame_validity_map[frames_parsed] = False
+            store_frame_validity(frames_parsed, False)
         if auto_update1:
             slider.setValue(total_frames)
             update_slider_label(slider.value(), frame_validity_map, label)
+
+    #bottom right widget
+    update_frame_counter_widget()
 
 
 # ----------------- data processing -------------------
@@ -3873,12 +4054,22 @@ def parse_file(file_content, chosen_spaced):
     global current_init_data, init_data_timeline
     global current_op_data, op_data_timeline
     global current_ver_data, ver_data_timeline
+    global modbus_send_buffer, modbus_recv_buffer, debug_dialog
+
+    # clear modbus buffer
+    modbus_send_buffer = ""
+    modbus_recv_buffer = ""
+    if debug_dialog is not None:
+        debug_dialog.modbus_send_edit.clear()
+        debug_dialog.modbus_recv_edit.clear()
 
     current_max = slider.maximum()
     slider.setValue(current_max)
     update_slider_label(current_max, frame_validity_map, label)
     frames_parsed = 0
     total_frames = 0
+    reset_frame_validity_counts()
+    update_frame_counter_widget()
     raw_file_buffer = ""
     is_spaced_format = chosen_spaced
     current_init_data.clear()
@@ -3908,66 +4099,242 @@ def parse_file(file_content, chosen_spaced):
     seID_stage_bytes.clear()
 
 
+def translate_asc_to_text(asc_content):
+    """
+    Translate LIN from ascii to txt for parser use
+    """
+    translated_lines = []
+
+    for line in asc_content.splitlines():
+        columns = line.split()
+
+
+        if len(columns) < 8:
+            continue
+
+        if columns[1].lower() != "li":
+            continue
+
+        if columns[3].lower() not in ("rx", "tx"):
+            continue
+
+        try:
+            frame_id = int(columns[2], 16)
+            data_length = int(columns[4])
+        except (ValueError, IndexError):
+            continue
+
+        # Your existing parser expects eight data bytes per frame.
+        if data_length != 8:
+            continue
+
+        data_text = columns[5:5 + data_length]
+
+        if len(data_text) != 8:
+            continue
+
+        try:
+            data_bytes = [int(value, 16) for value in data_text]
+        except ValueError:
+            continue
+
+        checksum_position = 5 + data_length
+
+        # Expected portion:
+        # checksum = 01
+        if len(columns) <= checksum_position + 2:
+            continue
+
+        if columns[checksum_position].lower() != "checksum":
+            continue
+
+        if columns[checksum_position + 1] != "=":
+            continue
+
+        checksum_text = columns[checksum_position + 2].upper()
+
+        try:
+            int(checksum_text, 16)
+        except ValueError:
+            continue
+
+        _, protected_id = compute_lin_enhanced_checksum(
+            frame_id,
+            data_bytes
+        )
+
+        translated_line = " ".join([
+            "00",
+            "55",
+            f"{protected_id:02X}",
+            *[value.upper() for value in data_text],
+            checksum_text
+        ])
+
+        translated_lines.append(translated_line)
+
+    if not translated_lines:
+        raise ValueError("No supported LIN frames were found in the ASC file.")
+
+    return "\n".join(translated_lines)
+
+
 # ---------- Start of Button Functions -----------
 def open_file_dialog():
-    global live_data_active
+    global live_data_active, live_data_log
+
     if live_data_active:
-        result_display.append("Live data is active. Turn it off to parse a file.")
+        result_display.append(
+            "Live data is active. Turn it off to parse a file."
+        )
         return
 
     options = QFileDialog.Options()
     options |= QFileDialog.ReadOnly
+
     fileName, _ = QFileDialog.getOpenFileName(
         window,
         "Select File",
         "",
-        "All Files (*);;Text Files (*.txt);;Binary Files (*.bin)",
+        (
+            "Supported Files (*.asc *.log *.txt *.bin);;"
+            "LIN ASCII Files (*.asc);;"
+            "Log Files (*.log);;"
+            "Text Files (*.txt);;"
+            "Binary Files (*.bin);;"
+            "All Files (*)"
+        ),
         options=options
     )
-    if fileName:
 
-        window.setWindowTitle(f"LIN_GUI - {os.path.basename(fileName)}")
+    if not fileName:
+        return
 
-        result_display.clear()
-        result_display.append(f"Selected file: {fileName}\n")
+    window.setWindowTitle(
+        f"LIN_GUI - {os.path.basename(fileName)}"
+    )
+
+    result_display.clear()
+    result_display.append(f"Selected file: {fileName}\n")
+
+    try:
+        with open(fileName, "rb") as file:
+            file_bytes = file.read()
+    except Exception as error:
+        result_display.append(f"Error reading file: {error}")
+        return
+
+    file_extension = os.path.splitext(fileName)[1].lower()
+    is_ascii_file = file_extension == ".asc"
+
+    # ASC is text, but it must first be translated into the existing
+    # spaced-hex text format.
+    if is_ascii_file:
+        is_binary = False
+
         try:
-            with open(fileName, 'rb') as f:
-                file_bytes = f.read()
-        except Exception as e:
-            result_display.append(f"Error reading file: {e}")
+            file_content = file_bytes.decode(
+                "utf-8-sig",
+                errors="replace"
+            )
+        except Exception as error:
+            result_display.append(
+                f"Error decoding ASC file: {error}"
+            )
             return
 
-        is_binary = any(b < 9 or (13 < b < 32) or b > 126 for b in file_bytes)
+        guessed_spaced = False
+
+    else:
+        is_binary = any(
+            byte < 9 or (13 < byte < 32) or byte > 126
+            for byte in file_bytes
+        )
+
         if is_binary:
-            result_display.append("Detected binary file. Interpreting as binary data...")
-            file_content = ' '.join([f"{b:02X}" for b in file_bytes])
+            result_display.append(
+                "Detected binary file. Interpreting as binary data..."
+            )
+
+            file_content = " ".join(
+                f"{byte:02X}" for byte in file_bytes
+            )
+
+            guessed_spaced = True
+
         else:
             try:
-                file_content = file_bytes.decode('utf-8', errors='replace')
-            except Exception as e:
-                result_display.append(f"Error decoding file: {e}")
+                file_content = file_bytes.decode(
+                    "utf-8",
+                    errors="replace"
+                )
+            except Exception as error:
+                result_display.append(
+                    f"Error decoding file: {error}"
+                )
                 return
 
-        guessed_spaced = guess_format(file_content)
-        dialog = FormatSelectionDialog(window, guessed_spaced, guessed_binary=is_binary)
-        if dialog.exec_() == QDialog.Accepted:
-            chosen_spaced, chosen_binary = dialog.selected_format()
-            if chosen_binary:
-                chosen_spaced = True
+            guessed_spaced = guess_format(file_content)
 
-            # Show loading dialog
-            loading_dialog = LoadingDialog(window)
-            loading_dialog.show()
-            QApplication.processEvents() # Ensure the dialog is displayed before parsing
+    # ASC is automatically selected for .asc files.
+    # Spaces is automatically selected when guess_format() detects spaces.
+    dialog = FormatSelectionDialog(
+        window,
+        guessed_spaced=guessed_spaced,
+        guessed_binary=is_binary,
+        guessed_ascii=is_ascii_file
+    )
+
+    if dialog.exec_() != QDialog.Accepted:
+        result_display.append(
+            "Format selection canceled. No parsing done."
+        )
+        return
+
+    chosen_spaced, chosen_binary, chosen_ascii = (
+        dialog.selected_format()
+    )
+
+    loading_dialog = LoadingDialog(window)
+    loading_dialog.show()
+    QApplication.processEvents()
+
+    try:
+        if chosen_ascii:
+            # Translate the ASC text into the same hex text format as
+            # the manually converted .txt file.
+            translated_text = translate_asc_to_text(file_content)
+
+            # Replace any previously cached ASC/live data.
+            live_data_log.clear()
+
+            # Cache each translated hexadecimal frame so the
+            # "Save Current Cached Data" button can export it.
+            live_data_log.extend(
+                translated_text.splitlines()
+            )
+
+            # Feed the translated text into the parser you already wrote.
+            file_content = translated_text
+            chosen_spaced = True
 
         else:
-            result_display.append("Format selection canceled. No parsing done.")
-            return
+            # Loading another non-ASC file also removes the previous
+            # translated ASC data from the save cache.
+            live_data_log.clear()
+
+            if chosen_binary:
+                chosen_spaced = True
 
         result_display.clear()
         parse_file(file_content, chosen_spaced)
 
-        # Close loading dialog after parsing is done
+    except Exception as error:
+        result_display.append(
+            f"Error processing selected file: {error}"
+        )
+
+    finally:
         loading_dialog.close()
 
 
@@ -4133,10 +4500,13 @@ def clear_all_data(dialog):
     global raw_file_buffer, frames_parsed, total_frames
     global frame_validity_map, init_data_timeline, op_data_timeline, ver_data_timeline
     global live_data_log, live_data_active
+    global modbus_send_buffer, modbus_recv_buffer, debug_dialog
     raw_file_buffer = ""
     frames_parsed = 0
     total_frames = 0
-    frame_validity_map.clear()
+    #frame_validity_map.clear()  #says uneeded I think I still do if weird stuff happening with invalid un comment
+    reset_frame_validity_counts()
+    update_frame_counter_widget()
     globals.cable_node_frames = []
     evID_buffer.clear()
     seID_buffer.clear()
@@ -4154,7 +4524,7 @@ def clear_all_data(dialog):
 
     # Reset Label
     global label
-    label.setText("Frame Number: 50 Unknown")
+    label.setText("Frame Number: 50    Unknown    Interpretation: Unknown")
     label.setStyleSheet("color: black;")
 
     # Recent Data Debug Tab
@@ -4184,6 +4554,13 @@ def clear_all_data(dialog):
     collapsible_EvModeCtrl.label_header.setText("")
     collapsible_SeModeCtrl_page.label_header.setText("")
     collapsible_SeTargets1_page.label_header.setText("")
+
+    # Modbus
+    modbus_send_buffer = ""
+    modbus_recv_buffer = ""
+    if debug_dialog is not None:
+        debug_dialog.modbus_send_edit.clear()
+        debug_dialog.modbus_recv_edit.clear()
 
     # Clear all display widgets using a loop
     for widget in display_widgets:
@@ -4454,7 +4831,7 @@ frame_time_toggle_button.setIcon(QIcon(resource_path(r"images/frame-time-toggle-
 frame_time_toggle_button.setFixedSize(45, 45)
 frame_time_toggle_button.setIconSize(QSize(40, 40))
 
-frame_time_toggle_button.setToolTip("Toggle on to View Frames off for Timing")
+frame_time_toggle_button.setToolTip("Frame Number / Timing")
 frame_time_toggle_button.setFont(font)
 frame_time_toggle_button.setCheckable(True)
 frame_time_toggle_button.setEnabled(True)
@@ -4558,9 +4935,45 @@ class DebugDialog(QDialog):
         self.tab_recent_layout.addWidget(self.recent_data_edit)
         self.tab_recent.setLayout(self.tab_recent_layout)
 
-        # Add both tabs to the QTabWidget
+        # tab modbus send
+        self.tab_modbus_send = QWidget()
+        self.tab_modbus_send_layout = QVBoxLayout(self.tab_modbus_send)
+        self.modbus_send_edit = QTextEdit()
+        self.modbus_send_edit.setReadOnly(True)
+        self.modbus_send_edit.setPlainText(modbus_send_buffer)  # Load history
+        self.tab_modbus_send_layout.addWidget(self.modbus_send_edit)
+
+        # New Save Button
+        self.save_send_btn = QPushButton("Save")
+        self.save_send_btn.clicked.connect(self.save_modbus_send)
+        self.tab_modbus_send_layout.addWidget(self.save_send_btn)
+        self.tab_modbus_send.setLayout(self.tab_modbus_send_layout)
+
+        # tab modbus recv
+        self.tab_modbus_recv = QWidget()
+        self.tab_modbus_recv_layout = QVBoxLayout(self.tab_modbus_recv)
+        self.modbus_recv_edit = QTextEdit()
+        self.modbus_recv_edit.setReadOnly(True)
+        self.modbus_recv_edit.setPlainText(modbus_recv_buffer)  # Load history
+        self.tab_modbus_recv_layout.addWidget(self.modbus_recv_edit)
+
+        # New Save Button
+        self.save_recv_btn = QPushButton("Save")
+        self.save_recv_btn.clicked.connect(self.save_modbus_recv)
+        self.tab_modbus_recv_layout.addWidget(self.save_recv_btn)
+        self.tab_modbus_recv.setLayout(self.tab_modbus_recv_layout)
+
+        # Add all tabs to the QTabWidget
         self.tab_widget.addTab(self.tab_debug, "Debug Info")
         self.tab_widget.addTab(self.tab_recent, "Recent Data")
+        self.tab_widget.addTab(self.tab_modbus_send, "Modbus Send")
+        self.tab_widget.addTab(self.tab_modbus_recv, "Modbus Receive")
+
+        # Add all tabs to the QTabWidget
+        self.tab_widget.addTab(self.tab_debug, "Debug Info")
+        self.tab_widget.addTab(self.tab_recent, "Recent Data")
+        self.tab_widget.addTab(self.tab_modbus_send, "Modbus Send")
+        self.tab_widget.addTab(self.tab_modbus_recv, "Modbus Receive")
 
         # --- Find Bar (as a QWidget) ---
         self.find_bar_widget = QWidget()
@@ -4637,15 +5050,23 @@ class DebugDialog(QDialog):
             slider.valueChanged.disconnect(self.update_recent_data_tab)
         except TypeError:
             pass
+        # The log mirror, the Modbus tabs and Clear check `debug_dialog is not None`
+        # before touching it, so forget the dialog before it is deleted.
+        global debug_dialog
+        if debug_dialog is self:
+            debug_dialog = None
         self.deleteLater()
 
     def update_recent_data_tab(self):
         from collections import Counter
         global slider, LAST_N_FRAMES, frame_type_map
 
-        end = min(slider.value(), len(globals.all_frame_types))
-        start = max(0, end - LAST_N_FRAMES)
-        window = globals.all_frame_types[start:end]
+        # Get current window range
+        end_idx = min(slider.value(), len(globals.all_frame_types))
+        start_idx = max(0, end_idx - LAST_N_FRAMES)
+
+        # Slice the window of frame types (fast operation)
+        window = globals.all_frame_types[start_idx:end_idx]
         counts = Counter(window)
 
         html = (
@@ -4658,42 +5079,34 @@ class DebugDialog(QDialog):
             "</tr>"
         )
 
-        seen = set()
-        for ftype in frame_type_map.values():
-            seen.add(ftype)
+        # Get unique frame types in this window
+        relevant_ftypes = set(window)
+
+        for ftype in relevant_ftypes:
             cnt = counts.get(ftype, 0)
 
-            times = [
-                ts
-                for (fno, ts) in globals.frame_timestamps.get(ftype, [])
-                if start < fno <= end
-            ]
+            all_entries = globals.frame_timestamps.get(ftype, [])
 
-            if len(times) > 1:
-                diffs = [t2 - t1 for t1, t2 in zip(times, times[1:])]
-                avg_str = f"{sum(diffs) / len(diffs):.3f}s"
+            if all_entries:
+                # key=lambda x: x[0] tells bisect to look at the frame_number (first item in tuple)
+                idx_start = bisect.bisect_right(all_entries, start_idx, key=lambda x: x[0])
+                idx_end = bisect.bisect_right(all_entries, end_idx, key=lambda x: x[0])
+
+                # Slice only the relevant timestamps
+                relevant_entries = all_entries[idx_start:idx_end]
+                times = [t[1] for t in relevant_entries]
+
+                if len(times) > 1:
+                    diffs = [t2 - t1 for t1, t2 in zip(times, times[1:])]
+                    avg_val = sum(diffs) / len(diffs)
+                    avg_str = f"{avg_val:.3f}s"
+                else:
+                    avg_str = "--"
             else:
                 avg_str = "--"
 
             html += f"<tr><td>{ftype}</td><td>{cnt}</td><td>{avg_str}</td></tr>"
 
-        # append any unknown labels that actually occurred
-        for ftype, cnt in counts.items():
-            if ftype not in seen:
-                times = [
-                    ts
-                    for (fno, ts) in globals.frame_timestamps.get(ftype, [])
-                    if start < fno <= end
-                ]
-                if len(times) > 1:
-                    diffs = [t2 - t1 for t1, t2 in zip(times, times[1:])]
-                    avg_str = f"{sum(diffs) / len(diffs):.3f}s"
-                else:
-                    avg_str = "--"
-
-                html += f"<tr><td>{ftype}</td><td>{cnt}</td><td>{avg_str}</td></tr>"
-
-        # Close table and push into the widget
         html += "</table>"
         self.recent_data_edit.setHtml(html)
 
@@ -4706,6 +5119,30 @@ class DebugDialog(QDialog):
             try:
                 with open(file_path, 'w', encoding='utf-8') as f:
                     f.write(self.text_display.toPlainText())
+            except Exception as e:
+                print(f"Error saving file: {e}")
+
+    def save_modbus_send(self):
+        options = QFileDialog.Options()
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Save Modbus Send Log", "modbus_send.log", "Log Files (*.log);;All Files (*)", options=options
+        )
+        if file_path:
+            try:
+                with open(file_path, 'w', encoding='utf-8') as f:
+                    f.write(self.modbus_send_edit.toPlainText())
+            except Exception as e:
+                print(f"Error saving file: {e}")
+
+    def save_modbus_recv(self):
+        options = QFileDialog.Options()
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Save Modbus Receive Log", "modbus_recv.log", "Log Files (*.log);;All Files (*)", options=options
+        )
+        if file_path:
+            try:
+                with open(file_path, 'w', encoding='utf-8') as f:
+                    f.write(self.modbus_recv_edit.toPlainText())
             except Exception as e:
                 print(f"Error saving file: {e}")
 
@@ -4806,6 +5243,108 @@ debug_button.clicked.connect(open_debug_dialog)
 
 # --- Create the main container widget and the top-level vertical layout ---
 central_widget = QWidget()
+
+
+#frame count overlay
+frame_count_widget = QLabel(central_widget)
+frame_count_widget.setTextFormat(Qt.RichText)
+frame_count_widget.setAttribute(
+    Qt.WA_TransparentForMouseEvents,
+    True
+)
+
+frame_count_widget.setStyleSheet("""
+    QLabel {
+        background-color: rgba(245, 245, 245, 225);
+        border: 1px solid #b8b8b8;
+        border-radius: 3px;
+        padding: 4px 16px;
+        font-family: "Times New Roman";
+        font-size: 11pt;
+    }
+""")
+
+
+def position_frame_counter_widget():
+    """Keep the counter in the bottom-right corner."""
+    margin = 6
+
+    frame_count_widget.adjustSize()
+
+    x_position = (
+        central_widget.width()
+        - frame_count_widget.width()
+        - margin
+    )
+
+    y_position = (
+        central_widget.height()
+        - frame_count_widget.height()
+        - margin
+    )
+
+    frame_count_widget.move(
+        max(0, x_position),
+        max(0, y_position)
+    )
+
+    frame_count_widget.raise_()
+
+
+def update_frame_counter_widget():
+    """
+    Refresh the totals shown in the small counter.
+
+    N/A means a frame is included in total_frames but has no entry in
+    frame_validity_map.
+    """
+    na_frame_count = max(
+        0,
+        total_frames - valid_frame_count - invalid_frame_count
+    )
+
+    frame_count_widget.setText(
+        "<span style='color:green;'>"
+        f"Valid {valid_frame_count}"
+        "</span>"
+        " | "
+        "<span style='color:red;'>"
+        f"Invalid {invalid_frame_count}"
+        "</span>"
+        " | "
+        "<span style='color:gray;'>"
+        f"N/A {na_frame_count}"
+        "</span>"
+    )
+
+    position_frame_counter_widget()
+
+
+class FrameCounterPositioner(QObject):
+    """Reposition the overlay whenever the main area changes size."""
+
+    def eventFilter(self, watched_object, event):
+        if event.type() in (QEvent.Resize, QEvent.Show):
+            QTimer.singleShot(
+                0,
+                position_frame_counter_widget
+            )
+
+        return False
+
+
+# Keep this object in a variable so Qt does not discard it.
+frame_counter_positioner = FrameCounterPositioner(
+    central_widget
+)
+
+central_widget.installEventFilter(
+    frame_counter_positioner
+)
+
+update_frame_counter_widget()
+
+
 top_level_layout = QVBoxLayout(central_widget)
 
 # --- Top section (Buttons and Slider) ---

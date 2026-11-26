@@ -4,7 +4,6 @@ from data_processing import format_frame
 import globals
 
 
-#   Redefine global names to match function call
 color_map = globals.color_map
 protocol_version_names = globals.protocol_version_names
 
@@ -13,6 +12,16 @@ def color_if_na(label, value):
         return f"{label}: <span style='color:#cfcfcf;'>{value}</span>"
     else:
         return f"{label}: {value}"
+
+# UPDATE FOR CRC32
+def get_crc_color(status):
+    """Returns the color string based on CRC match status."""
+    if status == "Match":
+        return "green"
+    elif status == "Mismatch":
+        return "red"
+    else:
+        return "brown" # Pending or Unknown
 
 def colorize_if_needed(text_value):
     color = color_map.get(text_value, None)
@@ -23,15 +32,34 @@ def colorize_if_needed(text_value):
 
 
 def update_slider_label(value, frame_validity_map, label):
+    # Frame validity
     if value in frame_validity_map:
         if frame_validity_map[value]:
-            is_valid = '<span style="color:green;">Valid Frame</span>'
+            validity_text = (
+                '<span style="color:green;">Valid Frame</span>'
+            )
         else:
-            is_valid = '<span style="color:red;">Invalid Frame</span>'
+            validity_text = (
+                '<span style="color:red;">Invalid Frame</span>'
+            )
     else:
-        is_valid = '<span style="color:black;">Unknown</span>'
+        validity_text = (
+            '<span style="color:black;">Unknown</span>'
+        )
 
-    label.setText(f"Frame Number: {value}    {is_valid}")
+    # Frame numbers start at 1, but list indexes start at 0.
+    frame_index = value - 1
+
+    if 0 <= frame_index < len(globals.all_frame_types):
+        interpretation = globals.all_frame_types[frame_index]
+    else:
+        interpretation = "Unknown"
+
+    label.setText(
+        f"Frame Number: {value}    "
+        f"{validity_text}    "
+        f"Interpretation: {interpretation}"
+    )
 
 
 def update_task_display(selected_frame, ver_data_timeline, op_data_timeline, task_operation_display, format_frame):
@@ -130,7 +158,7 @@ def update_contactor_state_display(selected_frame, ver_data_timeline, contactor_
     se_status_op, se_frame = chosen_data.get("SeStatusOp", ("N/A", 0))
     ev_status_op, ev_frame = chosen_data.get("EvStatusOp", ("N/A", 0))
 
-    # Determine the combined state and corresponding color for the header
+    # Determine state and color
     def combine_contactor_state(s_op, e_op):
         s_op_lower, e_op_lower = s_op.lower(), e_op.lower()
         if s_op_lower in ("not_available", "n/a") and e_op_lower in ("not_available", "n/a"):
@@ -590,21 +618,31 @@ def update_ratings_display(selected_frame, init_data_timeline, ratings_display):
 
     se_key_val_lines = [
         f"SeNomVoltageL1N:<span style='color:{color_nom_l1n};'> {se_nom_l1n_str} </span>",
+        "",
         f"SeNomVoltageLL:<span style='color:{color_nom_ll};'> {se_nom_ll_str} </span>",
+        "",
         f"SeFrequency:<span style='color:{color_freq};'> {se_freq_str} </span>",
         f"SeMaxCurrentL1:<span style='color:{color_max_l1};'> {se_max_l1_str} </span>",
+        "",
         f"SeMaxCurrentL2:<span style='color:{color_max_l2};'> {se_max_l2_str} </span>",
+        "",
         f"SeMaxCurrentL3:<span style='color:{color_max_l3};'> {se_max_l3_str} </span>",
+        "",
         f"SeMaxCurrentN:<span style='color:{color_max_n};'> {se_max_n_str} </span>",
     ]
 
     se_frame_lines = [
         format_frame(f_se_nom_l1n),
+        "",
         format_frame(f_se_nom_ll),
+        "",
         format_frame(f_se_freq),
         format_frame(f_se_max_l1),
+        "",
         format_frame(f_se_max_l2),
+        "",
         format_frame(f_se_max_l3),
+        "",
         format_frame(f_se_max_n),
     ]
 
@@ -615,12 +653,12 @@ def update_ratings_display(selected_frame, init_data_timeline, ratings_display):
         f"EvMinVoltageLL:<span style='color:{color_nom_ll};'> {ev_min_ll_str} </span>",
         f"EvFrequency:<span style='color:{color_freq};'> {ev_freq_str} </span>",
         f"EvMaxCurrentL1:<span style='color:{color_max_l1};'> {ev_maxC_l1_str} </span>",
-        f"EvMaxCurrentL2:<span style='color:{color_max_l2};'> {ev_maxC_l2_str} </span>",
-        f"EvMaxCurrentL3:<span style='color:{color_max_l3};'> {ev_maxC_l3_str} </span>",
-        f"EvMaxCurrentN:<span style='color:{color_ev_maxC_n};'> {ev_maxC_n_str} </span>",
         f"EvMinCurrentL1:<span style='color:{color_max_l1};'> {ev_minC_l1_str} </span>",
+        f"EvMaxCurrentL2:<span style='color:{color_max_l2};'> {ev_maxC_l2_str} </span>",
         f"EvMinCurrentL2:<span style='color:{color_max_l2};'> {ev_minC_l2_str} </span>",
-        f"EvMinCurrentL3:<span style='color:{color_max_l3};'> {ev_minC_l3_str} </span>"
+        f"EvMaxCurrentL3:<span style='color:{color_max_l3};'> {ev_maxC_l3_str} </span>",
+        f"EvMinCurrentL3:<span style='color:{color_max_l3};'> {ev_minC_l3_str} </span>",
+        f"EvMaxCurrentN:<span style='color:{color_ev_maxC_n};'> {ev_maxC_n_str} </span>"
     ]
 
 
@@ -1284,6 +1322,10 @@ def update_Op3EvID_display(selected_frame, op_data_timeline, Op3EvID_display, fo
         Op3EvID_display.setText("No EvID stage available.")
         return
 
+    # Determine Color
+    crc_status, _ = op_snap.get("EvCRC32Result", ("Pending", 0))
+    text_color = get_crc_color(crc_status)
+
     # EV keys.
     ev_id_keys = {
         "EvVIN": op_snap,
@@ -1314,8 +1356,10 @@ def update_Op3EvID_display(selected_frame, op_data_timeline, Op3EvID_display, fo
         if globals.na_toggle_active and is_na:
             continue
 
-        html.append(f"<tr><td style='padding:3px;'>{key}: {val}</td>"
+        # Apply color
+        html.append(f"<tr><td style='padding:3px;'><span style='color:{text_color};'>{key}: {val}</span></td>"
                     f"<td style='text-align:right;padding:3px;'>{format_frame(frame_no)}</td></tr>")
+
 
     html.append("</table></div>")
     scrollbar = Op3EvID_display.verticalScrollBar()
@@ -1333,6 +1377,10 @@ def update_Op3SeID_display(selected_frame, op_data_timeline, Op3SeID_display, fo
     if not op_snap:
         Op3SeID_display.setText("No SeID stage available.")
         return
+
+    # Determine Color
+    crc_status, _ = op_snap.get("SeCRC32Result", ("Pending", 0))
+    text_color = get_crc_color(crc_status)
 
     # SE keys. the sewifi stuff not tested
     se_id_keys = {
@@ -1367,7 +1415,8 @@ def update_Op3SeID_display(selected_frame, op_data_timeline, Op3SeID_display, fo
         if globals.na_toggle_active and is_na:
             continue
 
-        html.append(f"<tr><td style='padding:3px;'>{key}: {val}</td>"
+        # Apply color
+        html.append(f"<tr><td style='padding:3px;'><span style='color:{text_color};'>{key}: {val}</span></td>"
                     f"<td style='text-align:right;padding:3px;'>{format_frame(frame_no)}</td></tr>")
 
     html.append("</table></div>")
@@ -1386,6 +1435,10 @@ def update_ev_data_tab(selected_frame, init_data, op_data, ver_data, display_wid
     init_snap = next((s for f, s in reversed(init_data) if f <= selected_frame), {})
     op_snap = next((s for f, s in reversed(op_data) if f <= selected_frame), {})
     ver_snap = next((s for f, s in reversed(ver_data) if f <= selected_frame), {})
+
+    # Determine Color based on EV CRC
+    crc_status, _ = op_snap.get("EvCRC32Result", ("Pending", 0))
+    text_color = get_crc_color(crc_status)
 
     # An ordered list of keys for the "ev data" tab.
     ev_keys = [
@@ -1433,8 +1486,9 @@ def update_ev_data_tab(selected_frame, init_data, op_data, ver_data, display_wid
         if globals.na_toggle_active and is_na:
             continue
 
-        # Always display the row, showing N/A if the data doesn't exist for the selected frame
-        html.append(f"<tr><td style='padding:3px;'>{key}: {val}</td>"
+        current_text_color = text_color if source_snap == op_snap else "black"
+
+        html.append(f"<tr><td style='padding:3px;'><span style='color:{current_text_color};'>{key}: {val}</span></td>"
                     f"<td style='text-align:right;padding:3px;'>{format_frame(frame_no)}</td></tr>")
 
     if not found_any_data:
@@ -1459,6 +1513,10 @@ def update_se_data_tab(selected_frame, init_data, op_data, ver_data, display_wid
     if not op_snap:
         display_widget.setHtml("<div style='padding:10px;'>No SE data available for this frame.</div>")
         return
+
+    # Determine Color based on SE CRC
+    crc_status, _ = op_snap.get("SeCRC32Result", ("Pending", 0))
+    text_color = get_crc_color(crc_status)
 
     # Define all possible SE keys and their sources
     se_keys = {
@@ -1494,7 +1552,7 @@ def update_se_data_tab(selected_frame, init_data, op_data, ver_data, display_wid
         if globals.na_toggle_active and is_na:
             continue
 
-        html.append(f"<tr><td style='padding:3px;'>{key}: {val}</td>"
+        html.append(f"<tr><td style='padding:3px;'><span style='color:{text_color};'>{key}: {val}</span></td>"
                     f"<td style='text-align:right;padding:3px;'>{format_frame(frame_no)}</td></tr>")
 
     html.append("</table></div>")
@@ -1748,6 +1806,10 @@ def update_EvJ3072_display(selected_frame, op_data_timeline, EvJ3072_tab_display
         EvJ3072_tab_display.setHtml("No EvJ3072 data available.")
         return
 
+    # Determine Color based on EV CRC (as requested by user linkage)
+    crc_status, _ = op_snap.get("EvCRC32Result", ("Pending", 0))
+    text_color = get_crc_color(crc_status)
+
     # Keys that are being parsed in display_frames
     ev_j3072_keys = [
         "EvPwrCtrlModesSpt", "EvSupGridCode1", "EvSupGridCode2", "EvSupGridCode3", "EvSupGridCode4", "EvSupGridCode5",
@@ -1767,8 +1829,11 @@ def update_EvJ3072_display(selected_frame, op_data_timeline, EvJ3072_tab_display
             found_any_data = True
         if globals.na_toggle_active and any(sub in str(val).lower() for sub in na_strings):
             continue
-        html.append(f"<tr><td style='padding:3px; word-wrap:break-word;'>{key}: {val}</td>"
-                    f"<td style='text-align:right;padding:3px;'>{format_frame(frame_no)}</td></tr>")
+
+        # Apply color
+        html.append(
+            f"<tr><td style='padding:3px; word-wrap:break-word;'><span style='color:{text_color};'>{key}: {val}</span></td>"
+            f"<td style='text-align:right;padding:3px;'>{format_frame(frame_no)}</td></tr>")
 
     if not found_any_data:
         EvJ3072_tab_display.setHtml("No EvJ3072 data available for this frame.")
@@ -1789,6 +1854,10 @@ def update_SeJ3072_display(selected_frame, op_data_timeline, SeJ3072_tab_display
     if not op_snap:
         SeJ3072_tab_display.setHtml("No SeJ3072 data available.")
         return
+
+    # Determine Color based on SE CRC (as requested by user linkage)
+    crc_status, _ = op_snap.get("SeCRC32Result", ("Pending", 0))
+    text_color = get_crc_color(crc_status)
 
     # Keys that are being parsed in display_frames
     se_j3072_keys = [
@@ -1813,8 +1882,11 @@ def update_SeJ3072_display(selected_frame, op_data_timeline, SeJ3072_tab_display
             found_any_data = True
         if globals.na_toggle_active and any(sub in str(val).lower() for sub in na_strings):
             continue
-        html.append(f"<tr><td style='padding:3px; word-wrap:break-word;'>{key}: {val}</td>"
-                    f"<td style='text-align:right;padding:3px;'>{format_frame(frame_no)}</td></tr>")
+
+        # Apply color
+        html.append(
+            f"<tr><td style='padding:3px; word-wrap:break-word;'><span style='color:{text_color};'>{key}: {val}</span></td>"
+            f"<td style='text-align:right;padding:3px;'>{format_frame(frame_no)}</td></tr>")
 
     if not found_any_data:
         SeJ3072_tab_display.setHtml("No SeJ3072 data available for this frame.")
