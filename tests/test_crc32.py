@@ -81,13 +81,13 @@ def test_frames_inside_a_cycle_show_its_result_once_known(open_file, tmp_path, f
                     + control + pages)                             # frames 9-11: no CRC page yet
     g = open_file(log)
     assert g["total_frames"] == 11
-    colours = []
+    colors = []
     for frame in range(1, 12):
         g["slider"].setValue(frame)
         html = g[display].toHtml().lower()
-        colours.append(next(name for c, name in (("#008000", "green"), ("#ff0000", "red"),
+        colors.append(next(name for c, name in (("#008000", "green"), ("#ff0000", "red"),
                                               ("#b8860b", "pending")) if c in html))
-    assert colours == ["green"] * 4 + ["red"] * 4 + ["pending"] * 3
+    assert colors == ["green"] * 4 + ["red"] * 4 + ["pending"] * 3
 
 
 def test_rewinding_the_recorded_log_shows_each_cycles_result(open_file):

@@ -22,6 +22,7 @@ import re
 import log_formats
 from frame_store import FrameFlags, LogStore, StateHistory, TimedFrames
 from log_view import LogView
+from help_window import HelpWindow
 
 
 '''
@@ -924,7 +925,7 @@ class FormatSelectionDialog(QDialog):
         self.radio_spaces = QRadioButton("Spaces (36)")
         self.radio_binary = QRadioButton("Binary")
         self.radio_ascii = QRadioButton("ASCII File (.asc)")
-        # These two are recognised from their content and opened without this
+        # These two are recognized from their content and opened without this
         # question; they are listed so they can also be chosen by hand.
         self.radio_pcap = QRadioButton("Wireshark capture (.pcap / .pcapng, LIN link type)")
         self.radio_timed = QRadioButton("Timestamped hex capture (Unix time, then hex bytes, per line)")
@@ -1109,10 +1110,10 @@ class LoadingDialog(QDialog):
         self.progress_bar.setGeometry(0, gif_height + 30, gif_width, 20)
         self.setFixedSize(gif_width, gif_height + 50)
 
-        #PLACEMENT: centred on the main window
+        #PLACEMENT: centered on the main window
         if parent is not None:
-            centre = parent.frameGeometry().center()
-            self.move(centre.x() - self.width() // 2, centre.y() - self.height() // 2)
+            center = parent.frameGeometry().center()
+            self.move(center.x() - self.width() // 2, center.y() - self.height() // 2)
 
         # close() only hid the dialog: its animation kept running, one more per
         # file opened, and parsing (which processes events per frame) slowed down.
@@ -4267,7 +4268,7 @@ def open_file_dialog():
         result_display.append(f"Error reading file: {error}")
         return
 
-    # pcap and timestamped hex captures are recognised from their content and
+    # pcap and timestamped hex captures are recognized from their content and
     # need no format choice.
     if log_formats.is_pcap(file_bytes):
         open_with_progress(lambda progress: open_pcap(file_bytes, progress))
@@ -4995,6 +4996,40 @@ file_button.clicked.connect(open_file_dialog)
 live_data_button.clicked.connect(toggle_live_data)
 reset_time_button.clicked.connect(reset_live_data_timer)
 
+help_window = None
+
+
+def open_help(topic=None):
+    """Show the user guide (docs/USER_GUIDE.md), at a topic if one is given."""
+    global help_window
+    if help_window is None:
+        help_window = HelpWindow(resource_path(""), window)
+    if topic:
+        help_window.show_topic(topic)
+    help_window.show()
+    help_window.raise_()
+    help_window.activateWindow()
+
+
+help_button = QPushButton()
+help_button.setIcon(QIcon(resource_path(r"images/help.png")))
+help_button.setFixedSize(40, 40)
+help_button.setIconSize(QSize(27, 27))
+help_button.setToolTip("Help: the user guide (F1)")
+help_button.setStyleSheet("""
+    QPushButton {
+        background-color: transparent;
+        border:  none;
+    }
+    QPushButton:hover {
+        background-color: rgba(150, 150, 150, 50);
+    }
+""")
+help_button.clicked.connect(lambda: open_help())
+help_shortcut = QShortcut(QKeySequence("F1"), window)
+help_shortcut.setContext(Qt.ApplicationShortcut)
+help_shortcut.activated.connect(lambda: open_help())
+
 button_layout = QHBoxLayout()
 button_layout.addWidget(file_button)
 button_layout.addWidget(debug_button)
@@ -5004,6 +5039,7 @@ button_layout.addWidget(reset_time_button)
 button_layout.addWidget(NA_toggle)
 button_layout.addWidget(save_log_button)
 button_layout.addWidget(trash_button)
+button_layout.addWidget(help_button)
 button_layout.addStretch(1)
 
 
@@ -5100,7 +5136,7 @@ class DebugDialog(QDialog):
         # --- Main Text Display ---
         # The log itself, drawn a screenful at a time from the compressed store:
         # nothing is copied when the dialog opens, it follows the log as frames
-        # arrive, and it keeps the log's colours.
+        # arrive, and it keeps the log's colors.
         self.text_display = LogView(result_display)
         self.text_display.setFont(QFont("Times New Roman", 9))
 
@@ -5280,7 +5316,7 @@ class DebugDialog(QDialog):
         self.find_status_label.setText(f"{1 if total > 0 else 0}/{total}")
 
     def find_next(self):
-        """Scroll to and centre the current occurrence, then move on to the next
+        """Scroll to and center the current occurrence, then move on to the next
         one for the next Enter press."""
         if self.search_timer.isActive():            # Enter before the pause: search now
             self.search_timer.stop()

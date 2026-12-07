@@ -43,7 +43,7 @@ def test_selected_version_254_is_a_version_not_an_error(open_file, tmp_path):
     assert ver["EvSelectedVersion_EvVersionList"] == "254"
 
 
-def test_supported_versions_are_labelled_by_the_series(open_file, tmp_path):
+def test_supported_versions_are_labeled_by_the_series(open_file, tmp_path):
     # base 8.3.19 / 8.3.33: 0-2 defined, 3-239 reserved, 240-253 experimental, 254 reserved;
     # J3068/1 defines 3 and 103, J3068/2 defines 252
     g = _version_lists(open_file, tmp_path, 2, [3, 252, 254, 7, 245])

@@ -26,7 +26,7 @@ from PyQt5.QtCore import Qt
 
 
 def keep_indent(text):
-    """A line holding a coloured value is read as HTML, which drops its leading
+    """A line holding a colored value is read as HTML, which drops its leading
     spaces; keep them, as real spaces, so the line lines up with its frame."""
     if isinstance(text, str) and Qt.mightBeRichText(text):
         body = text.lstrip(" ")

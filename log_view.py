@@ -4,7 +4,7 @@
 A QTextEdit lays out and keeps every line it holds; this view asks the store
 for the few dozen lines in the window each time it paints, so a log of
 millions of lines opens at once and costs no memory beyond the store.  Lines
-keep their colours (HTML lines are drawn as rich text).  Lines are selected
+keep their colors (HTML lines are drawn as rich text).  Lines are selected
 whole, with the mouse or Ctrl+A, and copied with Ctrl+C; search results are
 highlighted in yellow, the current one in light blue.
 """
@@ -118,8 +118,8 @@ class LogView(QAbstractScrollArea):
             while index < len(lines) and lines[index] == number:
                 x0 = self._x_at(document, metrics, plain, offsets[index])
                 x1 = self._x_at(document, metrics, plain, offsets[index] + self.match_length)
-                colour = CURRENT_MATCH if index == self.current_match else MATCH
-                painter.fillRect(QRectF(left + x0, y, max(x1 - x0, 2), height), colour)
+                color = CURRENT_MATCH if index == self.current_match else MATCH
+                painter.fillRect(QRectF(left + x0, y, max(x1 - x0, 2), height), color)
                 index += 1
             first_match = index
             if rich:
@@ -142,9 +142,9 @@ class LogView(QAbstractScrollArea):
         return layout.lineAt(0).cursorToX(min(offset, document.firstBlock().length() - 1))[0]
 
     # -- moving
-    def scroll_to_line(self, number, centre=True):
+    def scroll_to_line(self, number, center=True):
         bar = self.verticalScrollBar()
-        target = number - (self.visible_lines() // 2 if centre else 0)
+        target = number - (self.visible_lines() // 2 if center else 0)
         bar.setValue(max(bar.minimum(), min(target, bar.maximum())))
         # bring a far-right match into view
         if 0 <= self.current_match < len(self.matches[0]):

@@ -56,84 +56,15 @@ There is 2 options for running this program.  <br><br>**1. [Only use if you have
 
 ### Usage
 
-1. **Run the Application**  
-   Navigate to wherever you installed the files on powershell, CMD, or whatever IDE you use and execute main.py to start the GUI:
-   ```bash
-   # CMD or Powershell run this when in project directory 
-   py main.py     # Python Version 3.13.5
-   python main.py # if previouse call didn't work try this
-   ```
+**The full user guide is [docs/USER_GUIDE.md](docs/USER_GUIDE.md).** It explains every button, panel and tab, the file formats, live data, saving, and how frames are checked. The same guide is built into the program: press **F1** or click the **?** button at the right end of the toolbar, then pick a topic from the tree or search it.
 
-2. **Main Interface Overview**  
-   - **Top Bar Controls:**
-     - **File Button:** Click to select and parse a LIN data file.
-     - **Debug Button:** Open a debug window to view debug information, and see buffer frames.
-     - **Live Data Toggle:** Toggle live data mode on/off. When activating, choose a serial port to start reading live data. Also, specify the amount of buffer frames you want. This defaults to 100 frames automatically if unspecified.
-     - **Frame or Frame Timing Toggle:** This toggles between the GUI showing what time it received the frame and showing the most recent frame number the data came from.
-     - **Reset Timer:** This allows you to sets a 0 point based on where the slider is located when pressed.
-     - **Toggle N/A's for ID stages and Data stages:** This is defaulted to off, but when enabled hides all N/A valued data in EvID, SeID, EvData, and SeData.
-     - **Save Log Button:** Save the frames received live or loaded from a file, as a hexadecimal text log, an ASCII bus log (`.asc`) or a pcap file that Wireshark decodes.
-     - **Trash Bin Button:** Clear all displayed and parsed data.
-     
-   - **Slider and Frame Navigation:**
-     - Drag the slider to navigate through frames. The slider shows the current frame and whether it is valid.
-     - Buttons around the slider allow frame-by-frame navigation, jumping to start/end frames, or directly inputting a frame number.
-	 - If the slider is selected, you may use the appropriate arrow keys to move the slider to the desired location
-	 - When in Live Mode the slider will move to show the newest frame coming in. To disable this click the slider or any arrow other than the skip to the end arrow. This arrow re-enables the slider to show the newest incoming frame.
-   
-   - **Data Display Sections:**
-     - **Overview:** The left side of the GUI is mainly SAE J3068 except for the control page drop down and the bottom data in task, this is a part of SAE J3068/1. The right side tabs all belong to SAE J3068/1 as well in the schedule known as OP3.
-	 - **NOTE:** If any of the fonts are too big for your screen simpy hover your mouse over the area of issue and hold control and use two fingers on the trackpad or scroll wheel going up or down to change the text size.
-	
-3. **Parsing a File:**
-   - Click the **File Button** to open a file selection dialog.
-   - Select the desired LIN data file (text, binary, log, an ASCII bus log `.asc`, a pcap or pcapng file, or a timestamped hex capture).
-   - A format selection dialog will appear, the program will guess the type of file you have selected. If it is right hit OK or Enter, if not select your file type.
-   - The format dialog also lists **Wireshark capture (.pcap / .pcapng)** and **Timestamped hex capture**. These two are normally recognised from the file's content and open without the dialog (see below); choosing one by hand opens the file as that format, or says the file is not one.
-   - Enter desired amount of buffer frames defaults to 100.
-   - After selection, the file is parsed, and data is visualized across frames using the slider. 
-   - While the file is decoded, a loading screen shows a progress bar with the number of frames done. A log of about 60,000 frames takes some 3 seconds; a 2.5-hour capture of about 770,000 frames takes some 35 seconds and about 300 MB of memory. The decoded log is kept compressed and only the lines on screen are drawn, so memory grows by a few hundred bytes per frame, in live sessions too.
-   - An `.asc` log brings its own times: the frame-time view is switched on, with 0 s at the log's start of measurement, so the panels, the frame headings and the Recent Data averages use the times the log recorded. Lines other than LIN frames (wake-ups, baud-rate changes, receive errors) are skipped. Both `base hex` and `base dec`, and absolute or relative timestamps, are read.
-   - A pcap or pcapng file of link type 212 (LIN), such as one saved from this tool or from Wireshark, opens without the format question, with each packet's time; 0 s is the first packet. Unanswered headers come back as unanswered headers, and LIN event packets (wake-up, sleep) are skipped. A capture of another link type (CAN, Ethernet) is refused with a message.
-   - A timestamped hex capture also opens without the format question and keeps its times. Lines starting with `#` are comments; every other line is one serial read: the Unix time in seconds, then the bytes read, as spaced hex. A `# connection <id>` line starts a new monitor connection, so a frame cut off at the end of one connection is not joined to the next. A read holds whatever arrived since the previous read (often several frames), so each frame gets the time of the read that brought its last byte, and frames in one read share that time.
-   - **CRC-32 colours (EvID, SeID, the data tabs and the J3072 tabs):** green is a cycle whose CRC page matched, red one that did not, and yellow a cycle still in progress. A cycle runs from its control page (page 0) to its CRC page (251). When the slider goes back into a cycle whose CRC page comes later in the log, that cycle's frames show its result, green or red, because the result is known by then. Yellow remains only for a cycle whose CRC page has not arrived yet (at the end of a log, or live before the CRC page) and for a cycle whose control page was not seen.
-   
-4. **Debug Information:**
-   - This window should be your go to when encountering errors within the program such as live data errors, serial port errors, and file parse errors. This also is where you can get a more in depth look of each frame and its determination of a valid frame such as checksum checks, Protected Identifier checks, and information bytes.
-   - When encountering an invalid frame this window will show the justification for it being classified as such. These classifications are explained later in this document.
-     - **Debug Info Tab:** This shows the decoded log, updated as frames arrive, and opens at once however long the log is: only the lines on screen are drawn. Click or drag to select whole lines (Shift+click extends, Ctrl+A selects all) and Ctrl+C or the right-click menu to copy them. It has a search bar at the top (Ctrl+F): the search ignores case and starts when you pause typing; Enter moves to the next match.
-     - **Recent Data Tab:** This displays the users buffer frames(The most recent amount of frames received specified by user.) in real time showing the average time between their own frame type and how many there are. This also comes with the capability to see if unspecified frames that are coming through such as ones not specified in the [SAEJ3068 series](https://en.wikipedia.org/wiki/SAE_J3068#Digital_Communication_for_AC_charging_%28LIN-CP%29) documents. It will display the frame type number it is receiving.
+Quick start:
 
-5. **Live Data Mode:**
-   - Toggle the **Live Data Button** to switch on live data mode.
-   - Select a serial port when prompted.
-   - The application will read binary data from the serial port, parse LIN frames in real-time, and update the displays.
-   - To stop live data mode, toggle the button off.
-   - Also allows user to specify amount of buffer frames user wants Default is 100.
-   - **Note** This application reads the serial port at 19200 Baud.
-   
-6. **Frame or Frame Timing Toggle:**
-   - This toggle automatically turns on when live data is on. This shows the time the frame was received when live data is being read. When toggled off it shows which most recent frame that data was pulled from.
-   
-7. **Reset Timer:**
-   - This allows you to set a time 0 when reading live data or a log with times (`.asc`, pcap or a timestamped capture), meaning lets say 100 frames were transmitted in 60 seconds. 
-   - If you drag the slider to frame 50 then hit the reset timer button, frame 50 will now be time 0s. Then frame 100 would be 30s, and frame 0 will be -30s.
-8. **Toggle N/A's for ID stages and Data stages:**
-   - This is defaulted to off
-   - When enabled hides all N/A valued data in EvID, SeID, EvData, and SeData.
-   - This is helpful to hide large amounts of non-transmitted data
-
-9. **Saving Logs:**
-   - Click the **Save Log Button** and pick a file type (or type the extension):
-     - **Hex log (`.log`):** the bytes as received, in hexadecimal; this file can be parsed through the file parser.
-     - **ASCII bus log (`.asc`):** one line per frame with its time, id, data and checksum, as bus-analysis tools write them; it can be loaded back with its times.
-     - **pcap (`.pcap`):** link type 212 (LIN, tcpdump.org), which Wireshark decodes as LIN frames, with checksum and parity errors flagged and unanswered headers marked "no slave response".
-   - Frames from a source without times (a hex or binary log) are written 10 ms apart in the `.asc` and `.pcap` files, and the save message says so.
-   - This is extremely powerful for taking a reading off a vehicle on one site and sending to another person via email to interpret with the parser on their side for analysis of the vehicle.
-
-10. **Clear Data:**
-    - Click the **Trash Bin Button** and confirm to clear all parsed data and reset the application state.
-    - This can be helpful when doing new tests so you don't have to re-open the application again.
+1. Start the program: double-click `dist\LIN-CP-Parser.exe` on Windows, or run `python main.py`.
+2. Click the file button (the first button) and open a log. A `.asc`, `.pcap` or `.pcapng` log, or a timestamped capture, opens with its times. For a hex or binary log, confirm the format the program suggests.
+3. Drag the slider, or click it and use the arrow keys, to step through the frames. The panels show each value as it was at that frame.
+4. To watch a vehicle and charger live, connect the LIN-Tool, click the live toggle (the third button) and choose its serial port.
+5. Open the debug window (the second button) for the full decoded log, with search, copy and save.
 
 ---
 

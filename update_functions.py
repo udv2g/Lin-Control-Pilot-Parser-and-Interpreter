@@ -307,7 +307,7 @@ def update_protocol_version_display(
     selected_protocol_version_display.setHtml(final_html)
     ratings_display.setHtml(final_html)
 
-    #  header colour & consensus version (green / brown / red)
+    #  header color & consensus version (green / brown / red)
     status_keys = [
         "SeStatusVer",  "EvStatusVer",
         "SeStatusInit", "EvStatusInit",

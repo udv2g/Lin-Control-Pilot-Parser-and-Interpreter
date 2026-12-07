@@ -98,13 +98,13 @@ def test_bus_events_and_crlf_are_skipped(gui):
                                  for f in (SE_VERSION_NA, EV_PRESENT_NA)]
 
 
-def test_coloured_values_keep_their_indent(open_file, tmp_path):
+def test_colored_values_keep_their_indent(open_file, tmp_path):
     log = tmp_path / "logger.asc"
     log.write_bytes(_logger_asc().encode())
     g = open_file(log)
     assert g["frame_validity_map"] == {1: True, 2: True}
     lines = g["result_display"].toPlainText().splitlines()
-    # N/A is drawn grey, which makes the line HTML; its indent must survive
+    # N/A is drawn gray, which makes the line HTML; its indent must survive
     assert "    SeSelectedVersion: N/A" in lines
     assert [l for l in lines if "EvPresentCurrent" in l and "Interpretation" not in l] == [
         f"    EvPresentCurrent{n}: N/A" for n in ("L1", "L2", "L3", "N")]

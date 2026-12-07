@@ -65,8 +65,8 @@ def test_arrow_keys(gui, open_file, monkeypatch):
     assert arrows.eventFilter(gui["frame_input"], left) is False and slider.value() == 9
 
 
-def test_crc_state_colours_are_distinct():
+def test_crc_state_colors_are_distinct():
     from update_functions import get_crc_color
-    colours = [get_crc_color(s) for s in ("Match", "Mismatch", "Pending")]
-    assert colours[0] == "green" and colours[1] == "red"
-    assert len(set(colours)) == 3 and colours[2] not in ("brown", "#A52A2A")
+    colors = [get_crc_color(s) for s in ("Match", "Mismatch", "Pending")]
+    assert colors[0] == "green" and colors[1] == "red"
+    assert len(set(colors)) == 3 and colors[2] not in ("brown", "#A52A2A")
