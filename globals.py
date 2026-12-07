@@ -82,3 +82,9 @@ protocol_version_names = {
     253: "UD Advanced",
     255: "N/A"
 }
+
+# CRC-32 cycles of the ID stage: (result key, frame of the cycle's control page)
+# -> "Match" or "Mismatch", once the cycle's CRC page has been decoded; and the
+# control-page frame of the cycle in progress, per result key.
+crc_results = {}
+crc_cycle_start = {}

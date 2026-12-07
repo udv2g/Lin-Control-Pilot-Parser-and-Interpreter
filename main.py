@@ -924,6 +924,10 @@ class FormatSelectionDialog(QDialog):
         self.radio_spaces = QRadioButton("Spaces (36)")
         self.radio_binary = QRadioButton("Binary")
         self.radio_ascii = QRadioButton("ASCII File (.asc)")
+        # These two are recognised from their content and opened without this
+        # question; they are listed so they can also be chosen by hand.
+        self.radio_pcap = QRadioButton("Wireshark capture (.pcap / .pcapng, LIN link type)")
+        self.radio_timed = QRadioButton("Timestamped hex capture (Unix time, then hex bytes, per line)")
 
         # Select the most likely format.
         if guessed_ascii:
@@ -940,6 +944,8 @@ class FormatSelectionDialog(QDialog):
         layout.addWidget(self.radio_spaces)
         layout.addWidget(self.radio_binary)
         layout.addWidget(self.radio_ascii)
+        layout.addWidget(self.radio_pcap)
+        layout.addWidget(self.radio_timed)
 
         # Buffer size
         self.buffer_label = QLabel("Enter amount of buffer frames:")
@@ -992,6 +998,14 @@ class FormatSelectionDialog(QDialog):
             self.radio_binary.isChecked(),
             self.radio_ascii.isChecked()
         )
+
+    def selected_capture(self):
+        """"pcap" or "timed" when one of the capture formats was chosen, else None."""
+        if self.radio_pcap.isChecked():
+            return "pcap"
+        if self.radio_timed.isChecked():
+            return "timed"
+        return None
 
 class SerialPortSelectionDialog(QDialog):
     def __init__(self, parent=None):
@@ -1164,6 +1178,22 @@ def update_op_data(key, value):
     op_history.set(key, value, frames_parsed)
 
 
+def start_crc_cycle(result_key):
+    """A control page starts a CRC-32 cycle: its result is Pending until the CRC page."""
+    update_op_data(result_key, "Pending")
+    globals.crc_cycle_start[result_key] = frames_parsed
+
+
+def finish_crc_cycle(result_key, result):
+    """The CRC page ends the cycle.  Its result is also kept against the frame
+    of the cycle's control page, so frames inside the cycle show the result
+    once it is known (when the slider goes back) instead of Pending."""
+    update_op_data(result_key, result)
+    start = globals.crc_cycle_start.pop(result_key, None)
+    if start is not None:
+        globals.crc_results[(result_key, start)] = result
+
+
 def reset_decoded_state():
     """Forget the decoded state, its per-frame history and the frame times."""
     for history in (init_history, op_history, ver_history):
@@ -1171,6 +1201,8 @@ def reset_decoded_state():
     globals.frame_timestamps.clear()
     globals.frame_time_by_number.clear()
     globals.frame_records.clear()
+    globals.crc_results.clear()
+    globals.crc_cycle_start.clear()
 
 
 def _assemble_and_update_field(page_buffer, field_name, expected_total_length):
@@ -1817,7 +1849,7 @@ def _decode_chunks(chunks, times, between_chunks):
 
                 if page == 0:
                     # --- Reset CRC status to Pending at start of transfer ---
-                    update_op_data("EvCRC32Result", "Pending")
+                    start_crc_cycle("EvCRC32Result")
                     # ---------------------------------------------------------------------
 
                     result_display.append(f"    EvID Control Page: {page}")
@@ -2633,11 +2665,11 @@ def _decode_chunks(chunks, times, between_chunks):
 
                     # CRC32 update ----------
                     if is_match:
-                        update_op_data("EvCRC32Result", "Match")
+                        finish_crc_cycle("EvCRC32Result", "Match")
                         result_display.append(
                             f"    <b><span style='color:green;'>    &nbsp;&nbsp;&nbsp;CRC Check: MATCH</span></b> (Computed: 0x{computed_crc:08X})")
                     else:
-                        update_op_data("EvCRC32Result", "Mismatch")
+                        finish_crc_cycle("EvCRC32Result", "Mismatch")
                         result_display.append(
                             f"    <b><span style='color:red;'>    &nbsp;&nbsp;&nbsp;CRC Check: MISMATCH</span></b> (Computed: 0x{computed_crc:08X})")
                     # ---------------------------------------
@@ -2662,7 +2694,7 @@ def _decode_chunks(chunks, times, between_chunks):
                 if page == 0:
 
                     # --- Reset CRC status to Pending ---
-                    update_op_data("SeCRC32Result", "Pending")
+                    start_crc_cycle("SeCRC32Result")
                     # ------------------------------------------------
 
                     result_display.append(f"    SeID Control Page: {page}")
@@ -3101,11 +3133,11 @@ def _decode_chunks(chunks, times, between_chunks):
 
                     # CRC32 UPDATE ---
                     if is_match:
-                        update_op_data("SeCRC32Result", "Match")
+                        finish_crc_cycle("SeCRC32Result", "Match")
                         result_display.append(
                             f"    <b><span style='color:green;'>    &nbsp;&nbsp;&nbsp;CRC Check: MATCH</span></b> (Computed: 0x{computed_crc:08X})")
                     else:
-                        update_op_data("SeCRC32Result", "Mismatch")
+                        finish_crc_cycle("SeCRC32Result", "Mismatch")
                         result_display.append(
                             f"    <b><span style='color:red;'>    &nbsp;&nbsp;&nbsp;CRC Check: MISMATCH</span></b> (Computed: 0x{computed_crc:08X})")
                     # ---------------------------------------
@@ -4209,7 +4241,7 @@ def open_file_dialog():
         (
             "Supported Files (*.asc *.log *.txt *.bin *.pcap *.pcapng);;"
             "LIN ASCII Files (*.asc);;"
-            "pcap, LIN link type (*.pcap *.pcapng);;"
+            "Wireshark capture, pcap / pcapng with LIN link type (*.pcap *.pcapng);;"
             "Log Files (*.log);;"
             "Text Files (*.txt);;"
             "Binary Files (*.bin);;"
@@ -4316,6 +4348,20 @@ def open_file_dialog():
     chosen_spaced, chosen_binary, chosen_ascii = (
         dialog.selected_format()
     )
+    capture = dialog.selected_capture()
+    if capture == "pcap":
+        open_with_progress(lambda progress: open_pcap(file_bytes, progress))
+        return
+    if capture == "timed":
+        text = file_bytes.decode("utf-8", errors="replace")
+        if not log_formats.is_timed_hex(text):
+            parse_file("", True)            # clear the previous file's frames
+            result_display.append(
+                "Error processing selected file: this is not a timestamped hex capture "
+                "(lines of a Unix time followed by hex bytes).")
+            return
+        open_with_progress(lambda progress: open_timed_hex(text, progress))
+        return
 
     loading_dialog = LoadingDialog(window)
     loading_dialog.show()

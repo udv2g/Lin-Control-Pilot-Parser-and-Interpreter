@@ -193,3 +193,28 @@ def test_live_session_over_a_pty(gui, monkeypatch, tmp_path):
         gui["debug_dialog"].close()
         os.close(master)
         os.close(slave)
+
+
+def test_format_dialog_lists_the_capture_formats(gui):
+    dialog = gui["FormatSelectionDialog"](None)
+    assert "Wireshark" in dialog.radio_pcap.text() and "pcapng" in dialog.radio_pcap.text()
+    assert "Timestamped" in dialog.radio_timed.text()
+    assert dialog.selected_capture() is None
+
+
+@pytest.mark.parametrize("choice,message", [
+    ("radio_pcap", "not a pcap or pcapng file"),
+    ("radio_timed", "not a timestamped hex capture")])
+def test_capture_format_chosen_for_another_file_says_so(gui, open_file, monkeypatch, tmp_path, choice, message):
+    path = tmp_path / "plain.log"
+    path.write_text("\n".join(" ".join(f"{b:02X}" for b in lin_frame(f, d)) for f, d in FRAMES))
+    open_file(os.path.join(TEST_FILES, "LIN-CP_emu_Log_Binary.log"))
+
+    def choose(self):
+        getattr(self, choice).setChecked(True)
+        return QDialog.Accepted
+    monkeypatch.setattr(gui["FormatSelectionDialog"], "exec_", choose)
+    g = open_file(path)
+    assert message in g["result_display"].toPlainText()
+    assert g["total_frames"] == 0                         # the previous file's frames are gone
+

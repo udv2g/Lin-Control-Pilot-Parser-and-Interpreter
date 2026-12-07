@@ -62,3 +62,42 @@ def test_log_from_a_per_cycle_sender_matches_every_crc(open_file):
     assert text.count("CRC Check: MATCH") == 62
     assert "CRC Check: MISMATCH" not in text
     assert not any(v is False for v in g["frame_validity_map"].values())
+
+
+@pytest.mark.parametrize("frame_id,display", [(0x0F, "op3_evid_display"), (0x10, "op3_seid_display")],
+                         ids=["EvID", "SeID"])
+def test_frames_inside_a_cycle_show_its_result_once_known(open_file, tmp_path, frame_id, display):
+    # Going back into a cycle whose CRC page comes later in the log shows the cycle's
+    # result (green or red), not Pending; a cycle without a CRC page stays Pending.
+    control = lin_frame(frame_id, [0, 3, 2, 97, 98, 0x11, 0xFF, 0xFF])
+    cycle = [(97, [1, 2, 3, 4, 5, 6, 7]), (98, [8, 9, 10, 11, 12, 13, 14])]
+    pages = b"".join(lin_frame(frame_id, [p] + d) for p, d in cycle)
+    wrong = bytearray(_crc_page(frame_id, cycle))
+    wrong[4] ^= 1                                                  # a CRC byte
+    wrong[11] = lin_frame(frame_id, list(wrong[3:11]))[11]         # with a correct LIN checksum
+    log = tmp_path / "cycles.bin"
+    log.write_bytes(control + pages + _crc_page(frame_id, cycle)  # frames 1-4: match
+                    + control + pages + bytes(wrong)               # frames 5-8: mismatch
+                    + control + pages)                             # frames 9-11: no CRC page yet
+    g = open_file(log)
+    assert g["total_frames"] == 11
+    colours = []
+    for frame in range(1, 12):
+        g["slider"].setValue(frame)
+        html = g[display].toHtml().lower()
+        colours.append(next(name for c, name in (("#008000", "green"), ("#ff0000", "red"),
+                                              ("#b8860b", "pending")) if c in html))
+    assert colours == ["green"] * 4 + ["red"] * 4 + ["pending"] * 3
+
+
+def test_rewinding_the_recorded_log_shows_each_cycles_result(open_file):
+    # CRC32_Match_test.log: every finished cycle, ID and Data stage, shows its own result
+    # at its control page, and no frame of a finished cycle shows Pending.
+    from update_functions import crc_result_at
+    import globals as gui_globals
+    g = open_file(os.path.join(TEST_FILES, "CRC32_Match_test.log"))
+    results = gui_globals.crc_results
+    assert sorted(results.values()).count("Match") == 2 and list(results.values()).count("Mismatch") == 8
+    for (key, start), result in results.items():
+        (_, state), = g["op_history"].upto(start)
+        assert crc_result_at(state, key) == result

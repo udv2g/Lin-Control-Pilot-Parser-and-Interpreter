@@ -25,6 +25,16 @@ def get_crc_color(status):
         # which reads as the red of a mismatch.
         return "#B8860B"
 
+def crc_result_at(op_snap, result_key):
+    """The CRC-32 result to show at a frame: Pending inside a cycle becomes the
+    cycle's Match or Mismatch once its CRC page has been decoded later in the
+    log, since the frames of that cycle are then known to be right or wrong."""
+    status, frame = op_snap.get(result_key, ("Pending", 0))
+    if status == "Pending":
+        status = globals.crc_results.get((result_key, frame), status)
+    return status
+
+
 def colorize_if_needed(text_value):
     color = color_map.get(text_value, None)
     if color:
@@ -1325,7 +1335,7 @@ def update_Op3EvID_display(selected_frame, op_data_timeline, Op3EvID_display, fo
         return
 
     # Determine Color
-    crc_status, _ = op_snap.get("EvCRC32Result", ("Pending", 0))
+    crc_status = crc_result_at(op_snap, "EvCRC32Result")
     text_color = get_crc_color(crc_status)
 
     # EV keys.
@@ -1381,7 +1391,7 @@ def update_Op3SeID_display(selected_frame, op_data_timeline, Op3SeID_display, fo
         return
 
     # Determine Color
-    crc_status, _ = op_snap.get("SeCRC32Result", ("Pending", 0))
+    crc_status = crc_result_at(op_snap, "SeCRC32Result")
     text_color = get_crc_color(crc_status)
 
     # SE keys. the sewifi stuff not tested
@@ -1439,7 +1449,7 @@ def update_ev_data_tab(selected_frame, init_data, op_data, ver_data, display_wid
     ver_snap = next((s for f, s in reversed(ver_data) if f <= selected_frame), {})
 
     # Determine Color based on EV CRC
-    crc_status, _ = op_snap.get("EvCRC32Result", ("Pending", 0))
+    crc_status = crc_result_at(op_snap, "EvCRC32Result")
     text_color = get_crc_color(crc_status)
 
     # An ordered list of keys for the "ev data" tab.
@@ -1517,7 +1527,7 @@ def update_se_data_tab(selected_frame, init_data, op_data, ver_data, display_wid
         return
 
     # Determine Color based on SE CRC
-    crc_status, _ = op_snap.get("SeCRC32Result", ("Pending", 0))
+    crc_status = crc_result_at(op_snap, "SeCRC32Result")
     text_color = get_crc_color(crc_status)
 
     # Define all possible SE keys and their sources
@@ -1809,7 +1819,7 @@ def update_EvJ3072_display(selected_frame, op_data_timeline, EvJ3072_tab_display
         return
 
     # Determine Color based on EV CRC (as requested by user linkage)
-    crc_status, _ = op_snap.get("EvCRC32Result", ("Pending", 0))
+    crc_status = crc_result_at(op_snap, "EvCRC32Result")
     text_color = get_crc_color(crc_status)
 
     # Keys that are being parsed in display_frames
@@ -1858,7 +1868,7 @@ def update_SeJ3072_display(selected_frame, op_data_timeline, SeJ3072_tab_display
         return
 
     # Determine Color based on SE CRC (as requested by user linkage)
-    crc_status, _ = op_snap.get("SeCRC32Result", ("Pending", 0))
+    crc_status = crc_result_at(op_snap, "SeCRC32Result")
     text_color = get_crc_color(crc_status)
 
     # Keys that are being parsed in display_frames
