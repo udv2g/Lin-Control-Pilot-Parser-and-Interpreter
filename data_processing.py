@@ -20,19 +20,12 @@ def format_frame(fno):
     else:
         # Toggle is ON, show time since the timer started.
         try:
-            # Find the timestamp for the current frame
-            frame_type_key = globals.all_frame_types[fno - 1]
-            timestamps_for_type = globals.frame_timestamps.get(frame_type_key, [])
-
-            current_ts = None
-            # This loop finds the specific timestamp for the frame number 'fno'
-            for frame_num, timestamp in timestamps_for_type:
-                if frame_num == fno:
-                    current_ts = timestamp
-                    break
+            # The frame's time, looked up directly (a scan of every frame of
+            # its type made each call slower as a live session grew)
+            current_ts = globals.frame_time_by_number.get(fno)
 
             # If found the frame's timestamp and the session start time is valid
-            if current_ts is not None and globals.live_data_start_time > 0:
+            if current_ts is not None:
                 time_diff = current_ts - globals.live_data_start_time
 
                 # Handle negative time if the new zero point is after this frame
@@ -192,13 +185,22 @@ def guess_format(file_content):
     return False
 
 
+# Each of the 256 byte values as one shared upper-case string: a long log
+# then costs a list slot per byte instead of a new string per byte.
+_HEX_BYTE = {}
+for _value in range(256):
+    for _text in {f"{_value:02X}", f"{_value:02x}", f"{_value:02X}".capitalize(), f"{_value:02x}".capitalize(),
+                  f"{_value:02X}"[0].lower() + f"{_value:02X}"[1]}:
+        _HEX_BYTE[_text] = f"{_value:02X}"
+
+
 def parse_hex_data(hex_data, is_spaced):
     if is_spaced:
-        tokens = re.split(r'\s+', hex_data.strip())
-        byte_list = [t.upper() for t in tokens if re.fullmatch(r'[0-9A-Fa-f]{2}', t)]
+        lookup = _HEX_BYTE.get
+        byte_list = [b for b in map(lookup, hex_data.split()) if b is not None]
     else:
-        cleaned = re.sub(r'[^0-9A-Fa-f]', '', hex_data)
-        byte_list = [cleaned[i:i + 2].upper() for i in range(0, len(cleaned), 2) if len(cleaned[i:i + 2]) == 2]
+        cleaned = re.sub(r'[^0-9A-Fa-f]', '', hex_data).upper()
+        byte_list = [_HEX_BYTE[cleaned[i:i + 2]] for i in range(0, len(cleaned) - 1, 2)]
     return byte_list
 
 

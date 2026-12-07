@@ -3,6 +3,8 @@
 
 from PyQt5.QtCore import QTimer
 
+from frame_store import FrameRecords, FrameTimes
+
 #   Core variables for serial and live data
 ser = None
 live_data_log = []
@@ -13,7 +15,9 @@ na_toggle_active = False
 
 frame_time_active = False
 all_frame_types = []
-frame_timestamps = {}
+frame_timestamps = {}       # frame type -> frame_store.TimedFrames
+frame_time_by_number = FrameTimes()   # frame number -> time (seconds since 1970) of that frame
+frame_records = FrameRecords()  # (time or None, "frame" | "header", bytes) as received, for export
 live_data_start_time = 0
 
 # Additional display widgets

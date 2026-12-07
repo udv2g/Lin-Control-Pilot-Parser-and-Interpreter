@@ -1488,7 +1488,7 @@ def update_ev_data_tab(selected_frame, init_data, op_data, ver_data, display_wid
         if globals.na_toggle_active and is_na:
             continue
 
-        current_text_color = text_color if source_snap == op_snap else "black"
+        current_text_color = text_color if source_snap is op_snap else "black"
 
         html.append(f"<tr><td style='padding:3px;'><span style='color:{current_text_color};'>{key}: {val}</span></td>"
                     f"<td style='text-align:right;padding:3px;'>{format_frame(frame_no)}</td></tr>")

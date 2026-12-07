@@ -3,11 +3,10 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QVBoxLayout, QWidget, QLabel, QSlider,
     QHBoxLayout, QSizePolicy, QSpacerItem, QFrame, QGridLayout, QPushButton,
     QFileDialog, QTextEdit, QDialog, QRadioButton, QDialogButtonBox, QLineEdit, QComboBox,
-    QToolButton, QScrollArea, QShortcut, QInputDialog, QMessageBox, QTabWidget
+    QToolButton, QScrollArea, QShortcut, QInputDialog, QMessageBox, QTabWidget, QProgressBar
 )
 from PyQt5.QtGui import QFont, QIcon, QFontMetrics, QKeySequence, QTextCursor, QColor, QPalette, QMovie
 from PyQt5.QtCore import Qt, QTimer, QSize, QSettings, QCoreApplication, QObject, QEvent
-import copy
 import os
 import sys
 import serial
@@ -20,6 +19,9 @@ import math
 import bisect # for debug log smart load
 
 import re
+import log_formats
+from frame_store import FrameFlags, LogStore, StateHistory, TimedFrames
+from log_view import LogView
 
 
 '''
@@ -47,20 +49,21 @@ live_data_log = globals.live_data_log
 auto_update1 = globals.auto_update
 
 # ---------------- Globals --------------------
-frame_validity_map = {}
+frame_validity_map = FrameFlags()
 raw_file_buffer = ""
 is_spaced_format = False
 frames_parsed = 0
 total_frames = 0
 live_data_active = False
 live_timer_state = False
-frame_validity_map = {}
 current_init_data = {}
-init_data_timeline = []
 current_op_data = {}
-op_data_timeline = []
 current_ver_data = {}
-ver_data_timeline = []
+# The decoded state at every valid frame, kept as each field's changes
+# (see frame_store.StateHistory); the panels read it through .upto(frame).
+init_history = StateHistory(current_init_data)
+op_history = StateHistory(current_op_data)
+ver_history = StateHistory(current_ver_data)
 evID_buffer = {}
 seID_buffer = {}
 evJ3072_buffer = {}
@@ -533,42 +536,10 @@ slider_container_layout = QVBoxLayout()
 slider_container_layout.addWidget(slider)
 slider_container_layout.addWidget(slider_label_bar)
 
-result_display = QTextEdit()
-result_display.setReadOnly(True)
-result_display.setFont(QFont("Times New Roman", 9))
-result_display.setAlignment(Qt.AlignCenter)
-result_display.setMinimumHeight(410)
-
-
-original_append = result_display.append
-
-def keep_indent(text):
-    """A line holding a coloured value is read as HTML, which drops its leading
-    spaces; keep them, as real spaces, so the line lines up with its frame."""
-    if isinstance(text, str) and Qt.mightBeRichText(text):
-        body = text.lstrip(" ")
-        indent = len(text) - len(body)
-        if indent:
-            return f'<span style="white-space:pre">{" " * indent}</span>{body}'
-    return text
-
-
-def smart_append(text):
-    text = keep_indent(text)
-    original_append(text)
-    if debug_dialog is not None and debug_dialog.isVisible():
-        debug_dialog.text_display.append(text)
-
-result_display.append = smart_append
-
-original_clear = result_display.clear
-
-def smart_clear():
-    original_clear()
-    if debug_dialog is not None and debug_dialog.isVisible():
-        debug_dialog.text_display.clear()
-
-result_display.clear = smart_clear
+# The decoded log.  It is kept compressed, line by line (frame_store.LogStore),
+# and shown by the debug dialog's LogView, which draws only the lines on screen:
+# a QTextEdit holding every line used about 700 bytes per line.
+result_display = LogStore()
 
 
 
@@ -1085,7 +1056,7 @@ class SerialPortSelectionDialog(QDialog):
 
 
 class LoadingDialog(QDialog):
-    """dialog to show a loading GIF"""
+    """Loading animation with a progress bar for the frames decoded so far."""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
@@ -1102,28 +1073,48 @@ class LoadingDialog(QDialog):
             # if GIF file is not found
             self.gif_label.setText("Loading...")
             self.gif_label.setStyleSheet("QLabel { background-color: #2E2E2E; color: white; font: 18pt; padding: 20px; border-radius: 15px; }")
-            self.setFixedSize(200, 100)
-            self.gif_label.setGeometry(0, 0, 200, 100)
+            gif_width, gif_height = 200, 100
         else:
             #GIF SIZE
             gif_width = 250
             gif_height = 300
-
-            self.setFixedSize(gif_width, gif_height)
-            self.gif_label.setGeometry(0, 0, gif_width, gif_height)
             self.movie.setScaledSize(QSize(gif_width, gif_height))
             self.gif_label.setMovie(self.movie)
             self.movie.start()
+        self.gif_label.setGeometry(0, 0, gif_width, gif_height)
 
-        #PLACEMENT
-        # I tried to make this dynamically move with screen, but couldn't get to work
-        pos_x = 650
-        pos_y = 300
-        self.move(pos_x, pos_y)
+        # Progress: "Decoding frame n of N" over a bar
+        self.progress_label = QLabel("Reading the file", self)
+        self.progress_label.setAlignment(Qt.AlignCenter)
+        self.progress_label.setStyleSheet(
+            "QLabel { background-color: rgba(46, 46, 46, 220); color: white; padding: 2px; border-radius: 4px; }")
+        self.progress_label.setGeometry(0, gif_height + 4, gif_width, 22)
+        self.progress_bar = QProgressBar(self)
+        self.progress_bar.setRange(0, 0)          # busy until the frame count is known
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setGeometry(0, gif_height + 30, gif_width, 20)
+        self.setFixedSize(gif_width, gif_height + 50)
+
+        #PLACEMENT: centred on the main window
+        if parent is not None:
+            centre = parent.frameGeometry().center()
+            self.move(centre.x() - self.width() // 2, centre.y() - self.height() // 2)
 
         # close() only hid the dialog: its animation kept running, one more per
         # file opened, and parsing (which processes events per frame) slowed down.
         self.finished.connect(self.stop_and_free)
+
+    def set_stage(self, text):
+        self.progress_label.setText(text)
+        QApplication.processEvents()
+
+    def set_progress(self, done, total):
+        """Called while frames are decoded (done of total chunks)."""
+        if total <= 0:
+            return
+        self.progress_bar.setRange(0, total)
+        self.progress_bar.setValue(done)
+        self.progress_label.setText(f"Decoding {done:,} of {total:,}")
 
     def stop_and_free(self):
         self.movie.stop()
@@ -1164,16 +1155,22 @@ def fsm_process_bytes(new_data_bytes):
 
 # -------------- update data ---------------------
 def update_init_data(key, value):
-    global frames_parsed
-    current_init_data[key] = (value, frames_parsed)
+    init_history.set(key, value, frames_parsed)
 
 def update_ver_data(key, value):
-    global frames_parsed
-    current_ver_data[key] = (value, frames_parsed)
+    ver_history.set(key, value, frames_parsed)
 
 def update_op_data(key, value):
-    global frames_parsed
-    current_op_data[key] = (value, frames_parsed)
+    op_history.set(key, value, frames_parsed)
+
+
+def reset_decoded_state():
+    """Forget the decoded state, its per-frame history and the frame times."""
+    for history in (init_history, op_history, ver_history):
+        history.reset()
+    globals.frame_timestamps.clear()
+    globals.frame_time_by_number.clear()
+    globals.frame_records.clear()
 
 
 def _assemble_and_update_field(page_buffer, field_name, expected_total_length):
@@ -1219,7 +1216,30 @@ def process_stage(page_buffer, field_name, string_position, data_bytes, field_to
 
 
 # --------------Display Frames -------------------
-def display_frames(chunks):
+def display_frames(chunks, times=None, progress=None):
+    """Decode chunks from parse_data_stream into the log and the state timelines.
+
+    times, if given, holds each chunk's time (seconds since 1970); in live mode a
+    chunk without one is stamped with the time it is decoded.  While a file
+    loads, events are processed (and progress(done, total) reported) at most
+    every 50 ms instead of per frame.
+    """
+    last_events = [time.monotonic()]
+
+    def between_chunks(index):
+        if live_data_active or time.monotonic() - last_events[0] < 0.05:
+            return
+        if progress is not None:
+            progress(index, len(chunks))
+        QApplication.processEvents()
+        last_events[0] = time.monotonic()
+
+    _decode_chunks(chunks, times, between_chunks)
+    if progress is not None:
+        progress(len(chunks), len(chunks))
+
+
+def _decode_chunks(chunks, times, between_chunks):
     global frames_parsed, total_frames, last_valid_frame, recent_frame_types
     statuses = ["StatusVer", "StatusInit", "StatusOp"]
     # Ver/Init: 0 Incomplete, 1 Complete, 2 Error, 3 Not Available (indices 0-3);
@@ -1264,11 +1284,17 @@ def display_frames(chunks):
         except (UnicodeDecodeError, IndexError):
             return "N/A"
 
-    for chunk_type, chunk_data in chunks:
+    for index, (chunk_type, chunk_data) in enumerate(chunks):
+        between_chunks(index)
 
-        if live_data_active == False:
-            # lets loading screen load and background processes happen
-            QApplication.processEvents()
+        chunk_time = times[index] if times is not None else None
+        if chunk_time is None and live_data_active:
+            chunk_time = time.time()
+        if chunk_type in ('frame', 'header'):
+            try:
+                globals.frame_records.append((chunk_time, chunk_type, bytes.fromhex("".join(chunk_data))))
+            except ValueError:
+                pass
 
         if chunk_type == 'header':
             result_display.append(f"<b><span style='color:#E67E22;'>Header without response:</span></b> {' '.join(chunk_data)}")
@@ -1300,9 +1326,12 @@ def display_frames(chunks):
             else:
                 ftype = f"Unknown Frame {frame_id:02X}"
 
-            if live_data_active:
-                now = time.time()
-                globals.frame_timestamps.setdefault(ftype, []).append((frames_parsed, now))
+            if chunk_time is not None:
+                timed = globals.frame_timestamps.get(ftype)
+                if timed is None:
+                    timed = globals.frame_timestamps[ftype] = TimedFrames()
+                timed.append((frames_parsed, chunk_time))
+                globals.frame_time_by_number[frames_parsed] = chunk_time
             globals.all_frame_types.append(ftype)
 
             frame_title = f"Frame {frames_parsed}:"
@@ -4011,12 +4040,9 @@ def display_frames(chunks):
             result_display.append("")
 
             if frame_validity_map[frames_parsed]:
-                snapshot_init = copy.deepcopy(current_init_data)
-                init_data_timeline.append((frames_parsed, snapshot_init))
-                snapshot_op = copy.deepcopy(current_op_data)
-                op_data_timeline.append((frames_parsed, snapshot_op))
-                snapshot_ver = copy.deepcopy(current_ver_data)
-                ver_data_timeline.append((frames_parsed, snapshot_ver))
+                init_history.take(frames_parsed)
+                op_history.take(frames_parsed)
+                ver_history.take(frames_parsed)
 
         except Exception as e:
             result_display.append(f"  Error processing frame: {e}")
@@ -4031,12 +4057,22 @@ def display_frames(chunks):
 
 
 # ----------------- data processing -------------------
-def process_live_data(new_data, is_spaced):
-    global raw_file_buffer, total_frames
+def process_live_data(new_data, is_spaced, progress=None):
+    global raw_file_buffer
     raw_file_buffer += new_data
     byte_list = parse_hex_data(raw_file_buffer, is_spaced)
     chunks, remainder = parse_data_stream(byte_list, live_data_active)
+    show_chunks(chunks, progress=progress)
 
+    if is_spaced:
+        raw_file_buffer = " ".join(remainder)
+    else:
+        raw_file_buffer = "".join(remainder)
+
+
+def show_chunks(chunks, times=None, progress=None):
+    """Extend the slider for the new frames and decode the chunks."""
+    global total_frames
     # Count new frames to update the slider range
     num_new_frames = sum(1 for chunk_type, _ in chunks if chunk_type == 'frame')
     if num_new_frames > 0:
@@ -4056,20 +4092,12 @@ def process_live_data(new_data, is_spaced):
         slider_label_bar.setRange(1, total_frames)
         slider_label_bar.setTickInterval(interval)
 
-    display_frames(chunks)
-
-    if is_spaced:
-        raw_file_buffer = " ".join(remainder)
-    else:
-        raw_file_buffer = "".join(remainder)
+    display_frames(chunks, times=times, progress=progress)
 
 
-def parse_file(file_content, chosen_spaced):
+def reset_for_new_file(chosen_spaced=True):
+    """Forget everything decoded from the previous file or session."""
     global raw_file_buffer, frames_parsed, total_frames, is_spaced_format, last_valid_frame
-    global current_init_data, init_data_timeline
-    global current_op_data, op_data_timeline
-    global current_ver_data, ver_data_timeline
-    global debug_dialog
 
     # clear modbus buffer
     for direction in modbus_tunnels:
@@ -4086,12 +4114,7 @@ def parse_file(file_content, chosen_spaced):
     update_frame_counter_widget()
     raw_file_buffer = ""
     is_spaced_format = chosen_spaced
-    current_init_data.clear()
-    init_data_timeline.clear()
-    current_op_data.clear()
-    op_data_timeline.clear()
-    current_ver_data.clear()
-    ver_data_timeline.clear()
+    reset_decoded_state()
     result_display.clear()
     globals.cable_node_frames = []
     evID_buffer.clear()
@@ -4104,8 +4127,11 @@ def parse_file(file_content, chosen_spaced):
     frame_validity_map.clear()
     recent_frame_types.clear()
     globals.all_frame_types.clear()
-    globals.frame_timestamps.clear()
-    process_live_data(file_content, is_spaced_format)
+    evID_stage_bytes.clear()
+    seID_stage_bytes.clear()
+
+
+def finish_loading():
     slider.setValue(total_frames)
     refresh_all_displays(slider.value())
     update_slider_label(slider.value(), frame_validity_map, label)
@@ -4113,84 +4139,54 @@ def parse_file(file_content, chosen_spaced):
     seID_stage_bytes.clear()
 
 
+def parse_file(file_content, chosen_spaced, progress=None):
+    """Decode a hex-text log (as text, spaced or not).  Frames have no times."""
+    reset_for_new_file(chosen_spaced)
+    set_frame_times_shown(False)
+    process_live_data(file_content, is_spaced_format, progress=progress)
+    finish_loading()
+
+
+def load_asc_log(asc_log, progress=None):
+    """Decode the frames of a parsed .asc log, with zero at its start of measurement."""
+    load_timed_records(asc_log.records(), asc_log.start_epoch(), progress)
+
+
+def load_timed_records(records, start, progress=None):
+    """Decode (time, kind, bytes) records (see log_formats) with their times."""
+    chunks = [(kind, [f"{b:02X}" for b in data]) for _, kind, data in records]
+    load_timed_chunks(chunks, [t for t, _, _ in records], start, progress)
+
+
+def load_timed_chunks(chunks, times, start, progress=None):
+    """Decode chunks that carry times (seconds since 1970), zero at start.
+
+    The frame-time view is switched on, so the frame headings, the panels and
+    the Recent Data averages use the log's own times; Reset Timer moves the
+    zero to the frame on the slider.
+    """
+    reset_for_new_file(True)
+    globals.live_data_start_time = start
+    set_frame_times_shown(True)
+    show_chunks(chunks, times=times, progress=progress)
+    finish_loading()
+
+
+def set_frame_times_shown(shown):
+    """Show frame times (True) or frame numbers, and allow Reset Timer when times exist."""
+    frame_time_toggle_button.setChecked(shown)
+    globals.frame_time_active = shown
+    frame_time_toggle_button.setIcon(QIcon(resource_path(
+        r"images/frame-time-toggle-on.png" if shown else r"images/frame-time-toggle-off.png")))
+    reset_time_button.setEnabled(shown or live_data_active)
+
+
 def translate_asc_to_text(asc_content):
-    """
-    Translate LIN from ascii to txt for parser use
-    """
-    translated_lines = []
-
-    for line in asc_content.splitlines():
-        columns = line.split()
-
-
-        if len(columns) < 8:
-            continue
-
-        if columns[1].lower() != "li":
-            continue
-
-        if columns[3].lower() not in ("rx", "tx"):
-            continue
-
-        try:
-            frame_id = int(columns[2], 16)
-            data_length = int(columns[4])
-        except (ValueError, IndexError):
-            continue
-
-        # Your existing parser expects eight data bytes per frame.
-        if data_length != 8:
-            continue
-
-        data_text = columns[5:5 + data_length]
-
-        if len(data_text) != 8:
-            continue
-
-        try:
-            data_bytes = [int(value, 16) for value in data_text]
-        except ValueError:
-            continue
-
-        checksum_position = 5 + data_length
-
-        # Expected portion:
-        # checksum = 01
-        if len(columns) <= checksum_position + 2:
-            continue
-
-        if columns[checksum_position].lower() != "checksum":
-            continue
-
-        if columns[checksum_position + 1] != "=":
-            continue
-
-        checksum_text = columns[checksum_position + 2].upper()
-
-        try:
-            int(checksum_text, 16)
-        except ValueError:
-            continue
-
-        _, protected_id = compute_lin_enhanced_checksum(
-            frame_id,
-            data_bytes
-        )
-
-        translated_line = " ".join([
-            "00",
-            "55",
-            f"{protected_id:02X}",
-            *[value.upper() for value in data_text],
-            checksum_text
-        ])
-
-        translated_lines.append(translated_line)
-
-    if not translated_lines:
+    """The LIN frames of an .asc log as spaced-hex lines (break, sync, PID, data, checksum)."""
+    asc_log = log_formats.read_asc(asc_content)
+    if not asc_log.frames:
         raise ValueError("No supported LIN frames were found in the ASC file.")
-
-    return "\n".join(translated_lines)
+    return "\n".join(" ".join(f"{b:02X}" for b in data) for _, _, data in asc_log.records())
 
 
 # ---------- Start of Button Functions -----------
@@ -4211,8 +4207,9 @@ def open_file_dialog():
         "Select File",
         "",
         (
-            "Supported Files (*.asc *.log *.txt *.bin);;"
+            "Supported Files (*.asc *.log *.txt *.bin *.pcap *.pcapng);;"
             "LIN ASCII Files (*.asc);;"
+            "pcap, LIN link type (*.pcap *.pcapng);;"
             "Log Files (*.log);;"
             "Text Files (*.txt);;"
             "Binary Files (*.bin);;"
@@ -4237,6 +4234,17 @@ def open_file_dialog():
     except Exception as error:
         result_display.append(f"Error reading file: {error}")
         return
+
+    # pcap and timestamped hex captures are recognised from their content and
+    # need no format choice.
+    if log_formats.is_pcap(file_bytes):
+        open_with_progress(lambda progress: open_pcap(file_bytes, progress))
+        return
+    if not fileName.lower().endswith(".asc"):
+        text = file_bytes.decode("utf-8", errors="replace")
+        if log_formats.is_timed_hex(text):
+            open_with_progress(lambda progress: open_timed_hex(text, progress))
+            return
 
     file_extension = os.path.splitext(fileName)[1].lower()
     is_ascii_file = file_extension == ".asc"
@@ -4314,42 +4322,25 @@ def open_file_dialog():
     QApplication.processEvents()
 
     try:
+        # The save cache holds what was received live; a file replaces it.
+        live_data_log.clear()
         if chosen_ascii:
-            # Translate the ASC text into the same hex text format as
-            # the manually converted .txt file.
-            try:
-                translated_text = translate_asc_to_text(file_content)
-            except ValueError as error:
+            loading_dialog.set_stage("Reading the log")
+            asc_log = log_formats.read_asc(file_content)
+            if not asc_log.frames:
                 # Nothing to show: clear the previous file's frames instead of
                 # leaving them under the new file's name.
-                live_data_log.clear()
                 parse_file("", True)
-                result_display.append(f"Error processing selected file: {error}")
+                result_display.append("Error processing selected file: "
+                                      "No supported LIN frames were found in the ASC file.")
                 return
-
-            # Replace any previously cached ASC/live data.
-            live_data_log.clear()
-
-            # Cache each translated hexadecimal frame so the
-            # "Save Current Cached Data" button can export it.
-            live_data_log.extend(
-                translated_text.splitlines()
-            )
-
-            # Feed the translated text into the parser you already wrote.
-            file_content = translated_text
-            chosen_spaced = True
-
+            load_asc_log(asc_log, progress=loading_dialog.set_progress)
+            if asc_log.skipped:
+                result_display.append(f"{asc_log.skipped} LIN frame lines could not be read and were skipped.")
         else:
-            # Loading another non-ASC file also removes the previous
-            # translated ASC data from the save cache.
-            live_data_log.clear()
-
             if chosen_binary:
                 chosen_spaced = True
-
-        result_display.clear()
-        parse_file(file_content, chosen_spaced)
+            parse_file(file_content, chosen_spaced, progress=loading_dialog.set_progress)
 
     except Exception as error:
         result_display.append(
@@ -4358,6 +4349,49 @@ def open_file_dialog():
 
     finally:
         loading_dialog.close()
+
+
+def open_with_progress(load):
+    """Run load(progress) under the loading dialog; errors go to the log."""
+    loading_dialog = LoadingDialog(window)
+    loading_dialog.show()
+    QApplication.processEvents()
+    try:
+        live_data_log.clear()
+        loading_dialog.set_stage("Reading the log")
+        load(loading_dialog.set_progress)
+    except Exception as error:
+        result_display.append(f"Error processing selected file: {error}")
+    finally:
+        loading_dialog.close()
+
+
+def open_pcap(file_bytes, progress):
+    try:
+        pcap_log = log_formats.read_pcap(file_bytes)
+    except ValueError:
+        parse_file("", True)            # clear the previous file's frames
+        raise
+    start = next((t for t, _, _ in pcap_log.records if t is not None), 0.0)
+    load_timed_records(pcap_log.records, start, progress)
+    if not pcap_log.records:
+        result_display.append("No LIN frames were found in the pcap file.")
+    if pcap_log.events:
+        result_display.append(f"{pcap_log.events} LIN event packets (wake-up, sleep) were skipped.")
+    if pcap_log.skipped:
+        result_display.append(f"{pcap_log.skipped} packets without 8 data bytes were skipped.")
+
+
+def open_timed_hex(text, progress):
+    timed = log_formats.read_timed_hex(text)
+    load_timed_chunks(timed.chunks, timed.times, timed.start, progress)
+    connections = f" over {timed.connections} connections" if timed.connections > 1 else ""
+    result_display.append(
+        f"Timestamped capture: {timed.reads} serial reads{connections}.  A frame has the time of "
+        "the read that brought its last byte, so frames in one read share a time.")
+    if timed.dropped:
+        result_display.append(f"{timed.dropped} bytes of a record cut off at the end of a "
+                              "connection were dropped.")
 
 
 def toggle_live_data():
@@ -4381,6 +4415,7 @@ def toggle_live_data():
 
             LAST_N_FRAMES = int(buffer_frames)
             globals.frame_timestamps.clear()
+            globals.frame_time_by_number.clear()
 
             result_display.append(
                 f"Live data mode activated. Will read binary from {selected_port} with LAST_N_FRAMES = {LAST_N_FRAMES}."
@@ -4520,7 +4555,7 @@ def clear_all_data(dialog):
     slider_label_bar.setTickInterval(10)
 
     global raw_file_buffer, frames_parsed, total_frames
-    global frame_validity_map, init_data_timeline, op_data_timeline, ver_data_timeline
+    global frame_validity_map
     global live_data_log, live_data_active
     global debug_dialog
     raw_file_buffer = ""
@@ -4554,15 +4589,8 @@ def clear_all_data(dialog):
     LAST_N_FRAMES = 100
     recent_frame_types = []
     globals.all_frame_types.clear()
-    globals.frame_timestamps.clear()
-
-    # Clear all data timelines and current data
-    init_data_timeline.clear()
-    op_data_timeline.clear()
-    ver_data_timeline.clear()
-    current_init_data.clear()
-    current_op_data.clear()
-    current_ver_data.clear()
+    # Clear all data timelines, current data and frame times
+    reset_decoded_state()
 
     # Clear Dropdown labels
     collapsible_task.label_header.setText("")
@@ -4705,7 +4733,7 @@ save_log_button.setIcon(QIcon(resource_path(r"images/save-icon.png")))
 save_log_button.setFixedSize(40, 40)
 save_log_button.setIconSize(QSize(25, 25))
 
-save_log_button.setToolTip("Save Current Cached Data")
+save_log_button.setToolTip("Save Data (hex log, ASC or pcap)")
 
 save_log_button.setStyleSheet("""
     QPushButton {
@@ -4718,24 +4746,53 @@ save_log_button.setStyleSheet("""
 """)
 
 
+SAVE_FORMATS = {
+    "Hex log (*.log)": ".log",
+    "ASCII bus log (*.asc)": ".asc",
+    "pcap, LIN link type (*.pcap)": ".pcap",
+}
+
+
 def save_live_data_log():
-    global live_data_log
+    """Save the frames received live or loaded from a file, as a hex log, an
+    ASCII (.asc) bus log or a pcap file (link type LIN, which Wireshark decodes).
+    The format follows the file name's extension, else the chosen file type."""
     options = QFileDialog.Options()
-    file_path, _ = QFileDialog.getSaveFileName(
+    file_path, chosen = QFileDialog.getSaveFileName(
         window,
-        "Save Live Data Log",
+        "Save Data",
         "",
-        "Text Files (*.log);;All Files (*)",
+        ";;".join(SAVE_FORMATS),
         options=options
     )
-    if file_path:
-        try:
+    if not file_path:
+        return
+    extension = os.path.splitext(file_path)[1].lower()
+    if extension not in (".log", ".txt", ".asc", ".pcap"):
+        extension = SAVE_FORMATS.get(chosen, ".log")
+        file_path += extension
+    records = list(globals.frame_records)
+    try:
+        if extension in (".log", ".txt"):
+            # What was received live, as received; else the frames of the loaded file
+            lines = list(live_data_log) or [" ".join(f"{b:02X}" for b in data) for _, _, data in records]
             with open(file_path, 'w', encoding='utf-8') as f:
-                for entry in live_data_log:
+                for entry in lines:
                     f.write(entry + "\n")
-            result_display.append(f"Live data log saved to {file_path}")
-        except Exception as e:
-            result_display.append(f"Error saving log: {e}")
+        elif not records:
+            result_display.append("Nothing to save: no frames have been received or loaded.")
+            return
+        elif extension == ".asc":
+            with open(file_path, 'w', encoding='ascii') as f:
+                log_formats.write_asc(records, f, start=globals.live_data_start_time or None)
+        else:
+            with open(file_path, 'wb') as f:
+                log_formats.write_pcap(records, f)
+        untimed = "" if all(t is not None for t, _, _ in records) or extension in (".log", ".txt") \
+            else " (the frames had no times; they are written 10 ms apart)"
+        result_display.append(f"Data saved to {file_path}{untimed}")
+    except Exception as e:
+        result_display.append(f"Error saving log: {e}")
 
 save_log_button.clicked.connect(save_live_data_log)
 
@@ -4872,32 +4929,18 @@ def reset_live_data_timer():
     Resets the session start time to the timestamp of the frame currently under the slider,
     making that frame the new "zero" point for time calculations.
     """
-    if not live_data_active:
-        result_display.append("Timer can only be reset during a live data session.")
+    if not live_data_active and not globals.frame_time_by_number:
+        result_display.append("Timer can only be reset during a live data session or on a log with times.")
         return
 
     fno_at_slider = slider.value()
-
-    try:
-        # Find the frame type for the selected frame number
-        ftype = globals.all_frame_types[fno_at_slider - 1]
-
-        # Find the specific timestamp for that frame
-        ts_at_slider = None
-        for fno, ts in globals.frame_timestamps.get(ftype, []):
-            if fno == fno_at_slider:
-                ts_at_slider = ts
-                break
-
-        if ts_at_slider:
-            globals.live_data_start_time = ts_at_slider
-            result_display.append(f"Timer zero point has been set to Frame {fno_at_slider}.")
-            refresh_all_displays(slider.value())  # Refresh all displays to show new relative times
-        else:
-            result_display.append(f"Could not find a timestamp for Frame {fno_at_slider}.")
-
-    except IndexError:
-        result_display.append(f"No frame data available for Frame {fno_at_slider} to reset timer.")
+    ts_at_slider = globals.frame_time_by_number.get(fno_at_slider)
+    if ts_at_slider is not None:
+        globals.live_data_start_time = ts_at_slider
+        result_display.append(f"Timer zero point has been set to Frame {fno_at_slider}.")
+        refresh_all_displays(slider.value())  # Refresh all displays to show new relative times
+    else:
+        result_display.append(f"Could not find a timestamp for Frame {fno_at_slider}.")
 
 NA_toggle.clicked.connect(toggle_na_view)
 frame_time_toggle_button.clicked.connect(frame_time_toggle)
@@ -4929,7 +4972,7 @@ class FindLineEdit(QLineEdit):
 
 
 class DebugDialog(QDialog):
-    def __init__(self, parent, debug_text):
+    def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle("Debug Info")
         self.setModal(True)
@@ -5009,16 +5052,11 @@ class DebugDialog(QDialog):
         self.find_bar_widget.setStyleSheet("background-color: #eee;")
 
         # --- Main Text Display ---
-        self.text_display = QTextEdit()
-        self.text_display.setReadOnly(True)
+        # The log itself, drawn a screenful at a time from the compressed store:
+        # nothing is copied when the dialog opens, it follows the log as frames
+        # arrive, and it keeps the log's colours.
+        self.text_display = LogView(result_display)
         self.text_display.setFont(QFont("Times New Roman", 9))
-        self.text_display.setPlainText(debug_text)
-
-        # Force highlight color for searching
-        palette = self.text_display.palette()
-        palette.setColor(QPalette.Active, QPalette.Highlight, QColor(135, 206, 250))
-        palette.setColor(QPalette.Inactive, QPalette.Highlight, QColor(135, 206, 250))
-        self.text_display.setPalette(palette)
 
         # --- Button Box ---
         self.button_box = QDialogButtonBox()
@@ -5041,7 +5079,12 @@ class DebugDialog(QDialog):
 
         self.find_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
         self.find_shortcut.activated.connect(self.toggle_find_bar)
-        self.find_line_edit.textChanged.connect(self.update_highlighting)
+        # Search once typing pauses: a long log takes a moment to search.
+        self.search_timer = QTimer(self)
+        self.search_timer.setSingleShot(True)
+        self.search_timer.setInterval(250)
+        self.search_timer.timeout.connect(lambda: self.update_highlighting(self.find_line_edit.text()))
+        self.find_line_edit.textChanged.connect(self.search_timer.start)
         self.find_line_edit.returnPressed.connect(self.find_next)
 
         self.setStyleSheet("""
@@ -5054,25 +5097,26 @@ class DebugDialog(QDialog):
                     }
                 """)
 
-        self.update_recent_data_tab()
-        slider.valueChanged.connect(self.update_recent_data_tab)
+        self.following_slider = False
         # finished is emitted however the dialog goes away (Close, Esc, the window's X)
         self.finished.connect(self.stop_following_slider)
 
+    def start_following_slider(self):
+        """Bring the Recent Data and Modbus tabs up to date and follow the slider."""
+        self.update_recent_data_tab()
+        for direction in modbus_tunnels:
+            self.show_modbus(direction)
+        if not self.following_slider:
+            slider.valueChanged.connect(self.update_recent_data_tab)
+            self.following_slider = True
+
     def stop_following_slider(self):
-        """Disconnect from the slider and free the dialog once it is closed.  Before
-        this, every dialog ever opened stayed alive and kept recomputing the
-        Recent Data table on each slider move, so the slider slowed down."""
-        try:
+        """Stop recomputing the Recent Data table on each slider move once the
+        dialog is closed.  The dialog itself is kept, hidden, so opening it
+        again is instant."""
+        if self.following_slider:
             slider.valueChanged.disconnect(self.update_recent_data_tab)
-        except TypeError:
-            pass
-        # The log mirror, the Modbus tabs and Clear check `debug_dialog is not None`
-        # before touching it, so forget the dialog before it is deleted.
-        global debug_dialog
-        if debug_dialog is self:
-            debug_dialog = None
-        self.deleteLater()
+            self.following_slider = False
 
     def update_recent_data_tab(self):
         from collections import Counter
@@ -5137,7 +5181,7 @@ class DebugDialog(QDialog):
         if file_path:
             try:
                 with open(file_path, 'w', encoding='utf-8') as f:
-                    f.write(self.text_display.toPlainText())
+                    result_display.write_plain(f)
             except Exception as e:
                 print(f"Error saving file: {e}")
 
@@ -5175,93 +5219,45 @@ class DebugDialog(QDialog):
         """Toggle the visibility of the find bar."""
         if self.find_bar_widget.isVisible():
             self.find_bar_widget.hide()
-            self.text_display.setExtraSelections([])
+            self.text_display.set_search("")
         else:
             self.find_bar_widget.show()
             self.find_line_edit.setFocus()
             self.update_highlighting(self.find_line_edit.text())
 
     def update_highlighting(self, search_text):
-        """Find all instances of the search text and highlight them.
-           The current match is highlighted in light blue; all other matches are highlighted in yellow."""
-        self.matches = []
-        if search_text:
-            cursor = QTextCursor(self.text_display.document())
-            cursor.movePosition(QTextCursor.Start)
-            while True:
-                cursor = self.text_display.document().find(search_text, cursor)
-                if cursor.isNull():
-                    break
-                self.matches.append(cursor.selectionStart())
-            self.current_match_index = 0
-        self.updateExtraSelections()
-        total = len(self.matches)
+        """Highlight every occurrence of the search text (ignoring case): the
+        current one in light blue, the others in yellow."""
+        total = self.text_display.set_search(search_text)
+        self.matches = range(total)
+        self.current_match_index = 0
         self.find_status_label.setText(f"{1 if total > 0 else 0}/{total}")
 
-    def updateExtraSelections(self):
-        """Set extra selections so that the current match is highlighted in light blue and others in yellow."""
-        extra_selections = []
-        search_text = self.find_line_edit.text()
-        if search_text:
-            doc = self.text_display.document()
-            for idx, pos in enumerate(self.matches):
-                cursor = QTextCursor(doc)
-                cursor.setPosition(pos)
-                cursor.setPosition(pos + len(search_text), QTextCursor.KeepAnchor)
-                selection = QTextEdit.ExtraSelection()
-                if idx == self.current_match_index:
-                    selection.format.setBackground(QColor(135, 206, 250))
-                else:
-                    selection.format.setBackground(Qt.yellow)
-                selection.cursor = cursor
-                extra_selections.append(selection)
-        self.text_display.setExtraSelections(extra_selections)
-
     def find_next(self):
-        """Scroll to and center the current occurrence of the search term.
-           The current match remains highlighted until the next Enter press."""
-        search_text = self.find_line_edit.text()
-        if not search_text or not self.matches:
-            return
-
-        self.updateExtraSelections()
-        pos = self.matches[self.current_match_index]
-        cursor = self.text_display.textCursor()
-        cursor.setPosition(pos)
-        cursor.setPosition(pos + len(search_text), QTextCursor.KeepAnchor)
-        self.text_display.setTextCursor(cursor)
-        QTimer.singleShot(0, lambda: self.center_cursor(cursor))
+        """Scroll to and centre the current occurrence, then move on to the next
+        one for the next Enter press."""
+        if self.search_timer.isActive():            # Enter before the pause: search now
+            self.search_timer.stop()
+            self.update_highlighting(self.find_line_edit.text())
         total = len(self.matches)
+        if not self.find_line_edit.text() or not total:
+            return
+        self.text_display.show_match(self.current_match_index)
         self.find_status_label.setText(f"{self.current_match_index + 1}/{total}")
         self.current_match_index = (self.current_match_index + 1) % total
 
-    def center_cursor(self, cursor):
-        """Center the given cursor in the text display by adjusting the vertical scrollbar."""
-        rect = self.text_display.cursorRect(cursor)
-        viewport_height = self.text_display.viewport().height()
-        new_value = rect.top() - (viewport_height - rect.height()) // 2
-        scrollbar = self.text_display.verticalScrollBar()
-        new_value = max(scrollbar.minimum(), min(new_value, scrollbar.maximum()))
-        scrollbar.setValue(new_value)
-        self.text_display.ensureCursorVisible()
-
 
 def open_debug_dialog():
+    """Show the debug dialog.  It is made once and shares the log's document,
+    so it opens at once however long the log is, and stays current."""
     global debug_dialog
-    debug_text = result_display.toPlainText()
-
-    debug_dialog = DebugDialog(window, debug_text)
-    debug_dialog.setModal(False)
-
-    #   Uncomment this code below to live update debug info I have commented it out it made it very laggy
-    #   This will not stop recent data from updating live
-    '''
-    result_display.textChanged.connect(
-        lambda: debug_dialog.text_display.setPlainText(result_display.toPlainText())
-    )
-    '''
-
+    if debug_dialog is None:
+        debug_dialog = DebugDialog(window)
+        debug_dialog.setModal(False)
+    debug_dialog.start_following_slider()
     debug_dialog.show()
+    debug_dialog.raise_()
+    debug_dialog.activateWindow()
 
 
 debug_button.clicked.connect(open_debug_dialog)
@@ -5643,6 +5639,10 @@ window.setCentralWidget(central_widget)
 
 # ------------- update Displays ---------------------
 def refresh_all_displays(value):
+    # Each panel needs only the state at the last valid frame up to the slider.
+    init_data_timeline = init_history.upto(value)
+    op_data_timeline = op_history.upto(value)
+    ver_data_timeline = ver_history.upto(value)
     update_slider_label(value, frame_validity_map, label)
     update_task_display(value, ver_data_timeline, op_data_timeline, task_operation_display, format_frame)
     update_contactor_state_display(value, ver_data_timeline, contactor_state_display, format_frame)
@@ -5672,6 +5672,44 @@ def refresh_all_displays(value):
     update_EvJ3072_display(value, op_data_timeline, EvJ3072_tab_display, format_frame)
     update_SeJ3072_display(value, op_data_timeline, SeJ3072_tab_display, format_frame)
     update_SeTargets1_display(value, op_data_timeline, SeTargets1_display, format_frame)
+
+def skip_unchanged_content(widget):
+    """Make setHtml/setText/setPlainText do nothing when the content is what the
+    widget already shows.  The panels are rebuilt on every slider move and every
+    live update, and re-setting a document costs a full layout even when its
+    text has not changed; most panels do not change from one frame to the next."""
+    shown = [None]
+
+    def wrap(name):
+        original = getattr(widget, name)
+
+        def setter(content):
+            if shown[0] == (name, content):
+                return
+            shown[0] = (name, content)
+            original(content)
+        setattr(widget, name, setter)
+
+    for name in ("setHtml", "setText", "setPlainText"):
+        if hasattr(widget, name):
+            wrap(name)
+    if hasattr(widget, "clear"):
+        original_clear = widget.clear
+
+        def clear():
+            shown[0] = None
+            original_clear()
+        widget.clear = clear
+
+
+for _panel in (task_operation_display, contactor_state_display, selected_protocol_version_display,
+               sesupported_protocol_versions_display, ratings_display, seavailable_current_display,
+               evpresent_current_display, evrequested_current_display, EvInfo_display, SeInfo_display,
+               sleep_connection_display, op3_evid_display, op3_seid_display, ev_data_tab_display,
+               se_data_tab_display, control_page_display, OP252_control_page_display, EvModeCtrl_display,
+               SeModeCtrl_display, EvJ3072_tab_display, SeJ3072_tab_display, SeTargets1_display):
+    if isinstance(_panel, QTextEdit):
+        skip_unchanged_content(_panel)
 
 # Initial call to populate displays
 refresh_all_displays(slider.value())

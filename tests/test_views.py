@@ -1,5 +1,5 @@
 # Copyright (c) 2026, Systems and Standards Group, Institute of Energy Conversion, University of Delaware
-"""Frame counter, frame-type label, debug-log mirror, control-page log lines and arrow keys."""
+"""Frame counter, frame-type label, debug-log view, control-page log lines and arrow keys."""
 import os
 
 from PyQt5.QtCore import QCoreApplication, QEvent, Qt
@@ -23,18 +23,21 @@ def test_slider_label_names_the_frame_type(gui, open_file):
     assert "Interpretation: SeVersionList" in gui["label"].text()
 
 
-def test_debug_log_mirror_after_close_and_on_a_new_file(gui, open_file):
-    gui["open_debug_dialog"]()
-    gui["debug_dialog"].close()
-    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-    # a closed dialog must not be touched while parsing
-    open_file(os.path.join(TEST_FILES, "LIN-CP_emu_Log_Binary.log"))
-    assert gui["debug_dialog"] is None
+def test_debug_dialog_shows_the_log_without_copying_it(gui, open_file):
     gui["open_debug_dialog"]()
     dialog = gui["debug_dialog"]
-    dialog.show()
+    # the dialog draws the log's own store: opening it copies nothing
+    assert dialog.text_display.store is gui["result_display"]
+    dialog.close()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+    # closed, it is kept (hidden) and still current when a file is loaded meanwhile
+    open_file(os.path.join(TEST_FILES, "LIN-CP_emu_Log_Binary.log"))
+    gui["open_debug_dialog"]()
+    assert gui["debug_dialog"] is dialog
+    assert dialog.text_display.toPlainText() == gui["result_display"].toPlainText()
+    assert "Frame 1:" in dialog.text_display.toPlainText()
+    # and a new file replaces, not appends to, what it shows
     open_file(os.path.join(TEST_FILES, "Test_FIle.log"))
-    # the mirror is cleared with the log and then follows it line for line
     assert dialog.text_display.toPlainText() == gui["result_display"].toPlainText()
     dialog.close()
 

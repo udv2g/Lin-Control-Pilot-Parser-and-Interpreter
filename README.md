@@ -72,7 +72,7 @@ There is 2 options for running this program.  <br><br>**1. [Only use if you have
      - **Frame or Frame Timing Toggle:** This toggles between the GUI showing what time it received the frame and showing the most recent frame number the data came from.
      - **Reset Timer:** This allows you to sets a 0 point based on where the slider is located when pressed.
      - **Toggle N/A's for ID stages and Data stages:** This is defaulted to off, but when enabled hides all N/A valued data in EvID, SeID, EvData, and SeData.
-     - **Save Log Button:** Save the logged live data to a text file to be able to be put through file parser at a later time. This saves the binary data into Hexadecimal.
+     - **Save Log Button:** Save the frames received live or loaded from a file, as a hexadecimal text log, an ASCII bus log (`.asc`) or a pcap file that Wireshark decodes.
      - **Trash Bin Button:** Clear all displayed and parsed data.
      
    - **Slider and Frame Navigation:**
@@ -87,16 +87,19 @@ There is 2 options for running this program.  <br><br>**1. [Only use if you have
 	
 3. **Parsing a File:**
    - Click the **File Button** to open a file selection dialog.
-   - Select the desired LIN data file (text or binary or log).
+   - Select the desired LIN data file (text, binary, log, an ASCII bus log `.asc`, a pcap or pcapng file, or a timestamped hex capture).
    - A format selection dialog will appear, the program will guess the type of file you have selected. If it is right hit OK or Enter, if not select your file type.
    - Enter desired amount of buffer frames defaults to 100.
    - After selection, the file is parsed, and data is visualized across frames using the slider. 
-   - Be sure to wait about 30 seconds some bigger files take longer than others. During this a loading screen will occur. If the loading screen has not disappeared from your screen it has not finished parsing your file even if things are happening while the loading screen is still on screen.
+   - While the file is decoded, a loading screen shows a progress bar with the number of frames done. A log of about 60,000 frames takes some 3 seconds; a 2.5-hour capture of about 770,000 frames takes some 35 seconds and about 300 MB of memory. The decoded log is kept compressed and only the lines on screen are drawn, so memory grows by a few hundred bytes per frame, in live sessions too.
+   - An `.asc` log brings its own times: the frame-time view is switched on, with 0 s at the log's start of measurement, so the panels, the frame headings and the Recent Data averages use the times the log recorded. Lines other than LIN frames (wake-ups, baud-rate changes, receive errors) are skipped. Both `base hex` and `base dec`, and absolute or relative timestamps, are read.
+   - A pcap or pcapng file of link type 212 (LIN), such as one saved from this tool or from Wireshark, opens without the format question, with each packet's time; 0 s is the first packet. Unanswered headers come back as unanswered headers, and LIN event packets (wake-up, sleep) are skipped. A capture of another link type (CAN, Ethernet) is refused with a message.
+   - A timestamped hex capture also opens without the format question and keeps its times. Lines starting with `#` are comments; every other line is one serial read: the Unix time in seconds, then the bytes read, as spaced hex. A `# connection <id>` line starts a new monitor connection, so a frame cut off at the end of one connection is not joined to the next. A read holds whatever arrived since the previous read (often several frames), so each frame gets the time of the read that brought its last byte, and frames in one read share that time.
    
 4. **Debug Information:**
    - This window should be your go to when encountering errors within the program such as live data errors, serial port errors, and file parse errors. This also is where you can get a more in depth look of each frame and its determination of a valid frame such as checksum checks, Protected Identifier checks, and information bytes.
    - When encountering an invalid frame this window will show the justification for it being classified as such. These classifications are explained later in this document.
-     - **Debug Info Tab:** This has a search bar at the top to search for specific frames. (This doesn't auto update data when line must close and reopen debug log to get the newest debug information)
+     - **Debug Info Tab:** This shows the decoded log, updated as frames arrive, and opens at once however long the log is: only the lines on screen are drawn. Click or drag to select whole lines (Shift+click extends, Ctrl+A selects all) and Ctrl+C or the right-click menu to copy them. It has a search bar at the top (Ctrl+F): the search ignores case and starts when you pause typing; Enter moves to the next match.
      - **Recent Data Tab:** This displays the users buffer frames(The most recent amount of frames received specified by user.) in real time showing the average time between their own frame type and how many there are. This also comes with the capability to see if unspecified frames that are coming through such as ones not specified in the [SAEJ3068 series](https://en.wikipedia.org/wiki/SAE_J3068#Digital_Communication_for_AC_charging_%28LIN-CP%29) documents. It will display the frame type number it is receiving.
 
 5. **Live Data Mode:**
@@ -111,7 +114,7 @@ There is 2 options for running this program.  <br><br>**1. [Only use if you have
    - This toggle automatically turns on when live data is on. This shows the time the frame was received when live data is being read. When toggled off it shows which most recent frame that data was pulled from.
    
 7. **Reset Timer:**
-   - This allows you to set a time 0 when reading live data, meaning lets say 100 frames were transmitted in 60 seconds. 
+   - This allows you to set a time 0 when reading live data or a log with times (`.asc`, pcap or a timestamped capture), meaning lets say 100 frames were transmitted in 60 seconds. 
    - If you drag the slider to frame 50 then hit the reset timer button, frame 50 will now be time 0s. Then frame 100 would be 30s, and frame 0 will be -30s.
 8. **Toggle N/A's for ID stages and Data stages:**
    - This is defaulted to off
@@ -119,8 +122,11 @@ There is 2 options for running this program.  <br><br>**1. [Only use if you have
    - This is helpful to hide large amounts of non-transmitted data
 
 9. **Saving Logs:**
-   - Click the **Save Log Button** to save the live data log to a text file after desired amount of data has already come in. 
-   - This save file can now be parsed through the file parser.
+   - Click the **Save Log Button** and pick a file type (or type the extension):
+     - **Hex log (`.log`):** the bytes as received, in hexadecimal; this file can be parsed through the file parser.
+     - **ASCII bus log (`.asc`):** one line per frame with its time, id, data and checksum, as bus-analysis tools write them; it can be loaded back with its times.
+     - **pcap (`.pcap`):** link type 212 (LIN, tcpdump.org), which Wireshark decodes as LIN frames, with checksum and parity errors flagged and unanswered headers marked "no slave response".
+   - Frames from a source without times (a hex or binary log) are written 10 ms apart in the `.asc` and `.pcap` files, and the save message says so.
    - This is extremely powerful for taking a reading off a vehicle on one site and sending to another person via email to interpret with the parser on their side for analysis of the vehicle.
 
 10. **Clear Data:**
