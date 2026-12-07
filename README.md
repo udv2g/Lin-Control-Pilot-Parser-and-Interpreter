@@ -1,5 +1,7 @@
 <!-- Copyright (c) 2026, Systems and Standards Group, Institute of Energy Conversion, University of Delaware -->
 # Lin Control Pilot Parser and Interpreter
+[![Tests](https://github.com/udv2g/Lin-Control-Pilot-Parser-and-Interpreter/actions/workflows/tests.yml/badge.svg)](https://github.com/udv2g/Lin-Control-Pilot-Parser-and-Interpreter/actions/workflows/tests.yml)
+
 [SAE J3068](https://www.sae.org/search/?qt=j3068) interpretation\
 CVORG / The University of Delaware   
 By Colden Rother and Dr. Ejzak
@@ -51,6 +53,7 @@ There is 2 options for running this program.  <br><br>**1. [Only use if you have
   python -m pip install -r requirements-dev.txt
   python -m pytest tests
   ```
+  GitHub runs the same tests on every push and pull request (`.github/workflows/tests.yml`): on Linux with Python 3.10 and 3.13, and on Windows with Python 3.13.
 
 ---
 
