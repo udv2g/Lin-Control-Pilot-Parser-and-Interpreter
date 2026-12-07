@@ -53,3 +53,10 @@ def test_gui_accepts_go_to_sleep(open_file, tmp_path):
     g = open_file(log)
     assert g["total_frames"] == 2
     assert g["frame_validity_map"][2] is True
+
+
+def test_frames_whose_sum_is_0xff():
+    # Frames like these were reported invalid by an older build: their checksum is 00
+    for frame_id, data in ((0x16, [0xFF, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x29]),   # SeModeCtrl
+                           (0x17, [0x68, 0, 0, 0, 0, 0, 0, 0])):                        # EvJ3072 page 104
+        assert compute_lin_enhanced_checksum(frame_id, data)[0] == 0x00

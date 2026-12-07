@@ -202,43 +202,59 @@ def parse_hex_data(hex_data, is_spaced):
     return byte_list
 
 
+def _is_header(buf, i):
+    return buf[i] in ("00", "80") and buf[i + 1] == "55"
+
+
+def _frame_checks(frame):
+    """True if a 12-byte record has a correct PID and checksum."""
+    try:
+        b = [int(x, 16) for x in frame]
+    except ValueError:
+        return False
+    checksum, pid = compute_lin_enhanced_checksum(b[2] & 0x3F, b[3:11])
+    return pid == b[2] and checksum == b[11]
+
+
 def parse_data_stream(byte_list, is_live_data=False):
     """
-    Parses a list of hex byte strings to extract LIN frames and identify garbage data between them.
-    This simplified version scans for a frame header and treats all preceding bytes as a 'garbage' chunk.
+    Splits a list of hex byte strings into LIN records: ('frame', 12 bytes) for
+    break, sync, PID, 8 data bytes and checksum; ('header', bytes) for a header
+    that no node answered (the next header follows it at once, as on a real bus);
+    ('garbage', bytes) for anything before a header.  Returns (chunks, the bytes
+    after the last complete record).
+
+    A 12-byte record that fails its PID or checksum and has another header inside
+    it is an unanswered header followed by the next record; a valid record is never
+    split, even when its data contain 00 55.  The list is walked with an index, so
+    the time grows linearly with the size of the log.
     """
     chunks = []
-    buffer = list(byte_list)
+    buf = list(byte_list)
+    n = len(buf)
+    pos = 0
     FULL_FRAME_LENGTH = 12
 
     while True:
-        header_start = -1
-        try:
-            for i in range(len(buffer) - 1):
-                if buffer[i] in ("00", "80") and buffer[i + 1] == "55":
-                    header_start = i
-                    break
-        except IndexError:
+        start = next((i for i in range(pos, n - 1) if _is_header(buf, i)), -1)
+        if start == -1:
             break
-
-        if header_start == -1:
+        if start > pos:
+            chunks.append(('garbage', buf[pos:start]))
+        pos = start
+        if n - pos < FULL_FRAME_LENGTH:
             break
+        frame = buf[pos:pos + FULL_FRAME_LENGTH]
+        if not _frame_checks(frame):
+            next_header = next((k for k in range(3, FULL_FRAME_LENGTH - 1) if _is_header(buf, pos + k)), None)
+            if next_header is not None:
+                chunks.append(('header', buf[pos:pos + next_header]))
+                pos += next_header
+                continue
+        chunks.append(('frame', frame))
+        pos += FULL_FRAME_LENGTH
 
-        if header_start > 0:
-            garbage = buffer[:header_start]
-            chunks.append(('garbage', garbage))
-
-        buffer = buffer[header_start:]
-
-        if len(buffer) >= FULL_FRAME_LENGTH:
-            frame = buffer[:FULL_FRAME_LENGTH]
-            chunks.append(('frame', frame))
-            buffer = buffer[FULL_FRAME_LENGTH:]
-        else:
-            break
-
-    remainder_list = buffer
-    return chunks, remainder_list
+    return chunks, buf[pos:]
 
 
 def evaluate_protocol_version(versions, version_name_map):
@@ -374,3 +390,82 @@ def format_j3072_time(byte_vals):
     except OverflowError:
         text = raw.decode("ascii") if all(32 <= b < 127 for b in raw) else None
         return f"{value} s, not a calendar date" + (f" (as text: '{text}')" if text else "")
+
+
+def modbus_crc16(data):
+    """Modbus RTU CRC-16 (polynomial 0xA001 reflected, initial value 0xFFFF)."""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return crc
+
+
+class ModbusTunnel:
+    """
+    Reassembles the Modbus messages one side sends through the J3072 frames in
+    the SunSpec stage (J3068/2 11.1.1.4, 11.1.1.5): a message starts on page 97
+    and continues on the following pages, 7 bytes per page, up to page 133.
+    Only the last fragment is padded with FF, and the message length is not
+    sent (11.2), so trailing FF bytes are removed and the Modbus CRC-16 decides
+    how many of them belong to the message (a CRC can end in FF).  FF bytes
+    inside a message are data and are kept.
+    """
+    FIRST_PAGE, LAST_PAGE = 97, 133
+
+    def __init__(self):
+        self.messages = []
+        self._current = None
+        self._next_page = None
+        self._broken = False
+        self._last_frame = None
+
+    def feed(self, databytes):
+        """Take one J3072 frame (page byte + 7 data bytes); returns True if it was a tunnel page."""
+        page = databytes[0]
+        if not self.FIRST_PAGE <= page <= self.LAST_PAGE:
+            return False
+        frame = tuple(databytes[:8])
+        if frame == self._last_frame:
+            return True                     # the same page polled again before the sender moved on
+        self._last_frame = frame
+        if page == self.FIRST_PAGE:
+            self._finish()
+            self._current, self._next_page, self._broken = list(databytes[1:8]), page + 1, False
+        elif self._current is not None and page == self._next_page and not self._broken:
+            self._current.extend(databytes[1:8])
+            self._next_page += 1
+        elif self._current is not None:
+            self._broken = True             # a page is missing or out of order
+        return True
+
+    def _finish(self):
+        if self._current is not None:
+            self.messages.append(self._format(self._current, self._broken, done=True))
+        self._current = None
+
+    @staticmethod
+    def _format(raw, broken, done):
+        core = list(raw)
+        while core and core[-1] == 0xFF:
+            core.pop()
+        message, note = core, ""
+        if broken:
+            note = "  (incomplete: a page is missing)"
+        else:
+            for length in range(len(core), len(raw) + 1):
+                body = raw[:length]
+                if length >= 4 and modbus_crc16(body[:-2]) == body[-2] | (body[-1] << 8):
+                    message, note = body, "  (CRC OK)"
+                    break
+            else:
+                note = "  (no valid Modbus CRC)" if done else "  (in progress)"
+        return " ".join(f"{b:02X}" for b in message) + note
+
+    def text(self):
+        lines = list(self.messages)
+        if self._current is not None:
+            lines.append(self._format(self._current, self._broken, done=False))
+        return "\n".join(lines)
+

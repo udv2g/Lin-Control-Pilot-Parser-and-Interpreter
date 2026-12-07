@@ -30,7 +30,7 @@ code comments for current project
 from data_processing import format_frame, format_selected_version, format_amp_value, format_voltage_value, \
     compute_lin_enhanced_checksum, guess_format, parse_hex_data, parse_data_stream, determine_protocol_version, \
     format_id_status, format_crc_status, format_Num_Prop_Pages, format_j3072_status, format_j3072_crc_status, \
-    crc_check, format_j3072_time
+    crc_check, format_j3072_time, ModbusTunnel
 
 from update_functions import (update_slider_label, update_task_display, update_contactor_state_display, \
     update_protocol_version_display, update_sesupported_protocol_versions_display, update_ratings_display, \
@@ -65,8 +65,8 @@ evID_buffer = {}
 seID_buffer = {}
 evJ3072_buffer = {}
 seJ3072_buffer = {}
-modbus_send_buffer = ""
-modbus_recv_buffer = ""
+# Modbus messages tunnelled through the J3072 frames, one reassembler per direction
+modbus_tunnels = {"ev": ModbusTunnel(), "se": ModbusTunnel()}
 evID_stage_bytes = bytearray()
 seID_stage_bytes = bytearray()
 raw_byte_list = []
@@ -468,7 +468,6 @@ Start_skip.clicked.connect(Start_frame)
 End_skip.clicked.connect(Last_frame)
 
 
-# Paste the new code starting here
 class FrameSliderArrowKeyFilter(QObject):
     """
     Reserve the Left and Right arrow keys for the frame slider.
@@ -491,6 +490,10 @@ class FrameSliderArrowKeyFilter(QObject):
         if QApplication.activeModalWidget() is not None:
             return False
 
+        # Text fields (the "Go to" frame box) keep their arrow keys.
+        if isinstance(QApplication.focusWidget(), (QLineEdit, QTextEdit)):
+            return False
+
         if not window.isActiveWindow():
             return False
 
@@ -509,7 +512,6 @@ class FrameSliderArrowKeyFilter(QObject):
 # Keep this variable so the filter remains active.
 frame_slider_arrow_filter = FrameSliderArrowKeyFilter(app)
 app.installEventFilter(frame_slider_arrow_filter)
-# End of new code
 
 
 top_bar = QHBoxLayout()
@@ -540,12 +542,33 @@ result_display.setMinimumHeight(410)
 
 original_append = result_display.append
 
+def keep_indent(text):
+    """A line holding a coloured value is read as HTML, which drops its leading
+    spaces; keep them, as real spaces, so the line lines up with its frame."""
+    if isinstance(text, str) and Qt.mightBeRichText(text):
+        body = text.lstrip(" ")
+        indent = len(text) - len(body)
+        if indent:
+            return f'<span style="white-space:pre">{" " * indent}</span>{body}'
+    return text
+
+
 def smart_append(text):
+    text = keep_indent(text)
     original_append(text)
     if debug_dialog is not None and debug_dialog.isVisible():
         debug_dialog.text_display.append(text)
 
 result_display.append = smart_append
+
+original_clear = result_display.clear
+
+def smart_clear():
+    original_clear()
+    if debug_dialog is not None and debug_dialog.isVisible():
+        debug_dialog.text_display.clear()
+
+result_display.clear = smart_clear
 
 
 
@@ -1206,38 +1229,11 @@ def display_frames(chunks):
     frequencies = ["None Supported", "50 Hz", "60 Hz", "50 Hz or 60 Hz"]
 
     def log_modbus_data(direction, databytes):
-        """
-        Extracts Modbus payload from LIN multiplexed pages, strips FF padding,
-        buffers it in memory, and dynamically updates the Debug tabs if open.
-        """
-        global modbus_send_buffer, modbus_recv_buffer, debug_dialog
-        page = databytes[0]
-
-        # J3068/2 SunSpec Modbus tunnel data is contained within pages 97 through 133
-        if 97 <= page <= 133:
-            # Extract Modbus payload (Bytes 1 through 7) and filter out 0xFF padding
-            valid_bytes = [b for b in databytes[1:8] if b != 0xFF]
-
-            # If the page was entirely FF padding, skip processing it
-            if not valid_bytes:
-                return
-
-            payload_hex = "".join(f"{b:02X} " for b in valid_bytes)
-
-            # Start a new line for every new Modbus message
-            if page == 97:
-                payload_hex = "\n" + payload_hex
-
-            if direction == "send":
-                modbus_send_buffer += payload_hex
-                if debug_dialog is not None and debug_dialog.isVisible():
-                    debug_dialog.modbus_send_edit.moveCursor(QTextCursor.End)
-                    debug_dialog.modbus_send_edit.insertPlainText(payload_hex)
-            else:
-                modbus_recv_buffer += payload_hex
-                if debug_dialog is not None and debug_dialog.isVisible():
-                    debug_dialog.modbus_recv_edit.moveCursor(QTextCursor.End)
-                    debug_dialog.modbus_recv_edit.insertPlainText(payload_hex)
+        """Feed a J3072 frame to the Modbus reassembler for one direction ("ev" or "se")
+        and refresh that tab of the debug dialog if it is open."""
+        if modbus_tunnels[direction].feed(databytes):
+            if debug_dialog is not None and debug_dialog.isVisible():
+                debug_dialog.show_modbus(direction)
 
     def get_status_values(prefix, d1, store_to_ver_data=False):
         temp = d1 >> 1
@@ -1273,6 +1269,11 @@ def display_frames(chunks):
         if live_data_active == False:
             # lets loading screen load and background processes happen
             QApplication.processEvents()
+
+        if chunk_type == 'header':
+            result_display.append(f"<b><span style='color:#E67E22;'>Header without response:</span></b> {' '.join(chunk_data)}")
+            result_display.append("")
+            continue
 
         if chunk_type == 'garbage':
             if chunk_data:
@@ -1482,7 +1483,7 @@ def display_frames(chunks):
 
                     for i, line_name in enumerate(lines):
                         amps_str = format_amp_value(databytes[i + 2])
-                        result_display.append(f"   EvRequestedCurrent{line_name}: {amps_str}") #weird glitch here fix
+                        result_display.append(f"    EvRequestedCurrent{line_name}: {amps_str}")
 
                     update_init_data("EvSelectedVersion", ev_sel_ver_str)
                     for i, line_name in enumerate(lines):
@@ -1503,7 +1504,7 @@ def display_frames(chunks):
                     result_display.append(f"    EvSelectedVersion: {ev_sel_ver_str}")
                     for i, line_name in enumerate(lines):
                         amps_str = format_amp_value(databytes[i + 1])
-                        result_display.append(f"   &nbsp; &nbsp; EvPresentCurrent{line_name}: {amps_str}")
+                        result_display.append(f"    EvPresentCurrent{line_name}: {amps_str}")
 
                     update_op_data("EvOpSelectedVersion", ev_sel_ver_str)
                     for i, line_name in enumerate(lines):
@@ -1786,7 +1787,7 @@ def display_frames(chunks):
                     evID_stage_bytes.extend(databytes)
 
                 if page == 0:
-                    # --- Reset CRC status to Pending (Brown) at start of transfer ---
+                    # --- Reset CRC status to Pending at start of transfer ---
                     update_op_data("EvCRC32Result", "Pending")
                     # ---------------------------------------------------------------------
 
@@ -1806,6 +1807,10 @@ def display_frames(chunks):
                         update_op_data("EvLastIDPage", str(databytes[4]))
                         update_op_data("EvCrcStatus", crc_status_str)
                         update_op_data("EvNumPropPages", str(num_prop_pages_str))
+                        result_display.append(f"    EvIDStatus: {status_str}")
+                        result_display.append(f"    EvNumIDPages: {databytes[2]}  EvFirstIDPage: {databytes[3]}  EvLastIDPage: {databytes[4]}")
+                        result_display.append(f"    EvCrcStatus: {crc_status_str}")
+                        result_display.append(f"    EvNumPropPages: {num_prop_pages_str}")
 
                 # Table 4: ID Stage
                 elif page == 1:
@@ -2547,7 +2552,7 @@ def display_frames(chunks):
 
                 elif page == 111:
                     EvCurWattCharge = (databytes[2] << 8) | (databytes[1])
-                    result_display.append(f"   EvCurWattCharge Page: 111")
+                    result_display.append(f"    EvCurWattCharge Page: 111")
                     if EvCurWattCharge >= 0xFF00:
                         update_op_data("EvCurWattCharge", f"N/A")
                     elif EvCurWattCharge >= 0xFE00:
@@ -2558,7 +2563,7 @@ def display_frames(chunks):
                         update_op_data("EvCurWattCharge", f"{(EvCurWattCharge * 0.050000):.3f} kW")
 
                     EvCurWattDischarge = (databytes[4] << 8) | (databytes[3])
-                    result_display.append(f"   EvCurWattDischarge Page: 111")
+                    result_display.append(f"    EvCurWattDischarge Page: 111")
                     if EvCurWattDischarge >= 0xFF00:
                         update_op_data("EvCurWattDischarge", f"N/A")
                     elif EvCurWattDischarge >= 0xFE00:
@@ -2570,7 +2575,7 @@ def display_frames(chunks):
 
                 elif page == 112:
                     EvCurVarAbsorb = (databytes[2] << 8) | (databytes[1])
-                    result_display.append(f"   EvCurVarAbsorb Page: 112")
+                    result_display.append(f"    EvCurVarAbsorb Page: 112")
                     if EvCurVarAbsorb >= 0xFF00:
                         update_op_data("EvCurVarAbsorb", f"N/A")
                     elif EvCurVarAbsorb >= 0xFE00:
@@ -2580,7 +2585,7 @@ def display_frames(chunks):
                     else:
                         update_op_data("EvCurVarAbsorb", f"{(EvCurVarAbsorb * 0.050000):.3f} kVA")
                     EvCurVarSupply = (databytes[4] << 8) | (databytes[3])
-                    result_display.append(f"   EvCurVarSupply Page: 112")
+                    result_display.append(f"    EvCurVarSupply Page: 112")
                     if EvCurVarSupply >= 0xFF00:
                         update_op_data("EvCurVarSupply", f"N/A")
                     elif EvCurVarSupply >= 0xFE00:
@@ -2593,8 +2598,8 @@ def display_frames(chunks):
 
                 elif page == 251:
                     EvCrc32 = (databytes[4] << 24) | (databytes[3] << 16) | (databytes[2] << 8) | (databytes[1])
-                    result_display.append(f"   EvCrc32 Page: 251")
-                    result_display.append(f"   EvCrc32 from frame = 0x{EvCrc32:08X}")
+                    result_display.append(f"    EvCrc32 Page: 251")
+                    result_display.append(f"    EvCrc32 from frame = 0x{EvCrc32:08X}")
                     is_match, computed_crc = crc_check( EvCrc32, evID_stage_bytes)
 
                     # CRC32 update ----------
@@ -2627,7 +2632,7 @@ def display_frames(chunks):
 
                 if page == 0:
 
-                    # --- Reset CRC status to Pending (Brown) ---
+                    # --- Reset CRC status to Pending ---
                     update_op_data("SeCRC32Result", "Pending")
                     # ------------------------------------------------
 
@@ -2647,6 +2652,10 @@ def display_frames(chunks):
                         update_op_data("SeLastIDPage", str(databytes[4]))
                         update_op_data("SeCrcStatus", crc_status_str)
                         update_op_data("SeNumPropPages", str(num_prop_pages_str))
+                        result_display.append(f"    SeIDStatus: {status_str}")
+                        result_display.append(f"    SeNumIDPages: {databytes[2]}  SeFirstIDPage: {databytes[3]}  SeLastIDPage: {databytes[4]}")
+                        result_display.append(f"    SeCrcStatus: {crc_status_str}")
+                        result_display.append(f"    SeNumPropPages: {num_prop_pages_str}")
 
                 # Table 7: ID Stage
                 elif page == 1:
@@ -3057,8 +3066,8 @@ def display_frames(chunks):
                 # CHANGED TO ACCOMMODATE CRC32 CHANGES DOESN'T WORK LIKE THIS IN CODE GEN
                 elif page == 251:
                     SeCrc32 = (databytes[4] << 24) | (databytes[3] << 16) | (databytes[2] << 8) | (databytes[1])
-                    result_display.append(f"   SeCrc32 Page: 251")
-                    result_display.append(f"   SeCrc32 from frame = 0x{SeCrc32:08X}")
+                    result_display.append(f"    SeCrc32 Page: 251")
+                    result_display.append(f"    SeCrc32 from frame = 0x{SeCrc32:08X}")
                     is_match, computed_crc = crc_check( SeCrc32, seID_stage_bytes)
 
                     # CRC32 UPDATE ---
@@ -3233,7 +3242,7 @@ def display_frames(chunks):
 
 #-------------------------- J3072 Code Gen -----------------------------------------------------
             elif frame_id == 0x17:  # EvJ3072 (23)
-                log_modbus_data("send", databytes)
+                log_modbus_data("ev", databytes)
                 result_display.append("  Interpretation: EvJ3072")
                 page = databytes[0]
                 update_op_data("EvJ3072Page", str(page))
@@ -3249,6 +3258,9 @@ def display_frames(chunks):
                         update_op_data("EvFirstJ3072Page", str(databytes[3]))
                         update_op_data("EvLastJ3072Page", str(databytes[4]))
                         update_op_data("EvJ3072CrcStatus", crc_status_str)
+                        result_display.append(f"    EvJ3072Status: {status_str}")
+                        result_display.append(f"    EvNumJ3072Pages: {databytes[2]}  EvFirstJ3072Page: {databytes[3]}  EvLastJ3072Page: {databytes[4]}")
+                        result_display.append(f"    EvJ3072CrcStatus: {crc_status_str}")
 
                 elif page == 1:
                     EvPwrCtrlModesSpt = (databytes[2] << 8) | (databytes[1])
@@ -3489,7 +3501,7 @@ def display_frames(chunks):
 
 
             elif frame_id == 0x18:  # SeJ3072 (24)
-                log_modbus_data("recv", databytes)
+                log_modbus_data("se", databytes)
                 result_display.append("  Interpretation: SeJ3072")
                 page = databytes[0]
                 update_op_data("SeJ3072Page", str(page))
@@ -3505,6 +3517,9 @@ def display_frames(chunks):
                         update_op_data("SeFirstJ3072Page", str(databytes[3]))
                         update_op_data("SeLastJ3072Page", str(databytes[4]))
                         update_op_data("SeJ3072CrcStatus", crc_status_str)
+                        result_display.append(f"    SeJ3072Status: {status_str}")
+                        result_display.append(f"    SeNumJ3072Pages: {databytes[2]}  SeFirstJ3072Page: {databytes[3]}  SeLastJ3072Page: {databytes[4]}")
+                        result_display.append(f"    SeJ3072CrcStatus: {crc_status_str}")
 
                 elif page == 1:
                     SePwrCtrlModesSpt = (databytes[2] << 8) | (databytes[1])
@@ -4054,14 +4069,13 @@ def parse_file(file_content, chosen_spaced):
     global current_init_data, init_data_timeline
     global current_op_data, op_data_timeline
     global current_ver_data, ver_data_timeline
-    global modbus_send_buffer, modbus_recv_buffer, debug_dialog
+    global debug_dialog
 
     # clear modbus buffer
-    modbus_send_buffer = ""
-    modbus_recv_buffer = ""
-    if debug_dialog is not None:
-        debug_dialog.modbus_send_edit.clear()
-        debug_dialog.modbus_recv_edit.clear()
+    for direction in modbus_tunnels:
+        modbus_tunnels[direction] = ModbusTunnel()
+        if debug_dialog is not None:
+            debug_dialog.show_modbus(direction)
 
     current_max = slider.maximum()
     slider.setValue(current_max)
@@ -4303,7 +4317,15 @@ def open_file_dialog():
         if chosen_ascii:
             # Translate the ASC text into the same hex text format as
             # the manually converted .txt file.
-            translated_text = translate_asc_to_text(file_content)
+            try:
+                translated_text = translate_asc_to_text(file_content)
+            except ValueError as error:
+                # Nothing to show: clear the previous file's frames instead of
+                # leaving them under the new file's name.
+                live_data_log.clear()
+                parse_file("", True)
+                result_display.append(f"Error processing selected file: {error}")
+                return
 
             # Replace any previously cached ASC/live data.
             live_data_log.clear()
@@ -4500,7 +4522,7 @@ def clear_all_data(dialog):
     global raw_file_buffer, frames_parsed, total_frames
     global frame_validity_map, init_data_timeline, op_data_timeline, ver_data_timeline
     global live_data_log, live_data_active
-    global modbus_send_buffer, modbus_recv_buffer, debug_dialog
+    global debug_dialog
     raw_file_buffer = ""
     frames_parsed = 0
     total_frames = 0
@@ -4556,11 +4578,10 @@ def clear_all_data(dialog):
     collapsible_SeTargets1_page.label_header.setText("")
 
     # Modbus
-    modbus_send_buffer = ""
-    modbus_recv_buffer = ""
-    if debug_dialog is not None:
-        debug_dialog.modbus_send_edit.clear()
-        debug_dialog.modbus_recv_edit.clear()
+    for direction in modbus_tunnels:
+        modbus_tunnels[direction] = ModbusTunnel()
+        if debug_dialog is not None:
+            debug_dialog.show_modbus(direction)
 
     # Clear all display widgets using a loop
     for widget in display_widgets:
@@ -4940,7 +4961,7 @@ class DebugDialog(QDialog):
         self.tab_modbus_send_layout = QVBoxLayout(self.tab_modbus_send)
         self.modbus_send_edit = QTextEdit()
         self.modbus_send_edit.setReadOnly(True)
-        self.modbus_send_edit.setPlainText(modbus_send_buffer)  # Load history
+        self.modbus_send_edit.setPlainText(modbus_tunnels["ev"].text())  # Load history
         self.tab_modbus_send_layout.addWidget(self.modbus_send_edit)
 
         # New Save Button
@@ -4954,7 +4975,7 @@ class DebugDialog(QDialog):
         self.tab_modbus_recv_layout = QVBoxLayout(self.tab_modbus_recv)
         self.modbus_recv_edit = QTextEdit()
         self.modbus_recv_edit.setReadOnly(True)
-        self.modbus_recv_edit.setPlainText(modbus_recv_buffer)  # Load history
+        self.modbus_recv_edit.setPlainText(modbus_tunnels["se"].text())  # Load history
         self.tab_modbus_recv_layout.addWidget(self.modbus_recv_edit)
 
         # New Save Button
@@ -4966,14 +4987,10 @@ class DebugDialog(QDialog):
         # Add all tabs to the QTabWidget
         self.tab_widget.addTab(self.tab_debug, "Debug Info")
         self.tab_widget.addTab(self.tab_recent, "Recent Data")
-        self.tab_widget.addTab(self.tab_modbus_send, "Modbus Send")
-        self.tab_widget.addTab(self.tab_modbus_recv, "Modbus Receive")
+        self.tab_widget.addTab(self.tab_modbus_send, "Modbus EV to SE")
+        self.tab_widget.addTab(self.tab_modbus_recv, "Modbus SE to EV")
 
         # Add all tabs to the QTabWidget
-        self.tab_widget.addTab(self.tab_debug, "Debug Info")
-        self.tab_widget.addTab(self.tab_recent, "Recent Data")
-        self.tab_widget.addTab(self.tab_modbus_send, "Modbus Send")
-        self.tab_widget.addTab(self.tab_modbus_recv, "Modbus Receive")
 
         # --- Find Bar (as a QWidget) ---
         self.find_bar_widget = QWidget()
@@ -5079,8 +5096,10 @@ class DebugDialog(QDialog):
             "</tr>"
         )
 
-        # Get unique frame types in this window
-        relevant_ftypes = set(window)
+        # Frame types in this window, in frame-id order (then any unknown types by name),
+        # so the rows keep their place as the slider moves.
+        known_order = {name: i for i, name in enumerate(frame_type_map.values())}
+        relevant_ftypes = sorted(counts, key=lambda name: (known_order.get(name, len(known_order)), name))
 
         for ftype in relevant_ftypes:
             cnt = counts.get(ftype, 0)
@@ -5122,10 +5141,16 @@ class DebugDialog(QDialog):
             except Exception as e:
                 print(f"Error saving file: {e}")
 
+    def show_modbus(self, direction):
+        """Show the reassembled Modbus messages of one direction ("ev" or "se")."""
+        edit = self.modbus_send_edit if direction == "ev" else self.modbus_recv_edit
+        edit.setPlainText(modbus_tunnels[direction].text())
+        edit.moveCursor(QTextCursor.End)
+
     def save_modbus_send(self):
         options = QFileDialog.Options()
         file_path, _ = QFileDialog.getSaveFileName(
-            self, "Save Modbus Send Log", "modbus_send.log", "Log Files (*.log);;All Files (*)", options=options
+            self, "Save Modbus EV to SE Log", "modbus_ev_to_se.log", "Log Files (*.log);;All Files (*)", options=options
         )
         if file_path:
             try:
@@ -5137,7 +5162,7 @@ class DebugDialog(QDialog):
     def save_modbus_recv(self):
         options = QFileDialog.Options()
         file_path, _ = QFileDialog.getSaveFileName(
-            self, "Save Modbus Receive Log", "modbus_recv.log", "Log Files (*.log);;All Files (*)", options=options
+            self, "Save Modbus SE to EV Log", "modbus_se_to_ev.log", "Log Files (*.log);;All Files (*)", options=options
         )
         if file_path:
             try:

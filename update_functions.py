@@ -21,7 +21,9 @@ def get_crc_color(status):
     elif status == "Mismatch":
         return "red"
     else:
-        return "brown" # Pending or Unknown
+        # Pending (a cycle in progress) or unknown.  Not "brown": HTML brown is #A52A2A,
+        # which reads as the red of a mismatch.
+        return "#B8860B"
 
 def colorize_if_needed(text_value):
     color = color_map.get(text_value, None)
