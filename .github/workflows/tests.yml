@@ -26,6 +26,8 @@ jobs:
             tshark: true            # also checks the pcap files against Wireshark's reader
           - os: windows-latest      # the platform the executable is built for
             python: "3.13"
+          - os: macos-latest        # Apple silicon
+            python: "3.13"
     env:
       QT_QPA_PLATFORM: offscreen
     steps:

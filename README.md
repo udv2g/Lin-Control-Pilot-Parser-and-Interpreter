@@ -53,7 +53,7 @@ There is 2 options for running this program.  <br><br>**1. [Only use if you have
   python -m pip install -r requirements-dev.txt
   python -m pytest tests
   ```
-  GitHub runs the same tests on every push and pull request (`.github/workflows/tests.yml`): on Linux with Python 3.10 and 3.13, and on Windows with Python 3.13.
+  GitHub runs the same tests on every push and pull request (`.github/workflows/tests.yml`): on Linux with Python 3.10 and 3.13, and on Windows and macOS with Python 3.13.
 
 ---
 
